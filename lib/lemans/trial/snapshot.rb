@@ -11,14 +11,14 @@ module Lemans
 
       private attr_reader :task, :environment, :workdir, :paths, :timeout, :baseline
 
-      def initialize(task, environment, timeout: 300)
+      def initialize(task, environment, timeout: 300, baseline: nil)
         @task = task
         @environment = environment
         @timeout = timeout
 
         @workdir = task.environment.workdir
         @paths = task.verifier.restore_paths
-        @baseline = nil
+        @baseline = baseline
       end
 
       # Sealing failure is an environment error: the agent has not run yet.

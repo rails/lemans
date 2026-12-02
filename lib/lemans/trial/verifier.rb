@@ -7,8 +7,7 @@ require "tmpdir"
 
 module Lemans
   class Trial
-    # Verifies a trial in the sandbox the agent worked in, after Trial has closed
-    # its network. The tests are uploaded fresh at verification time, never before.
+    # Grades the submitted worktree in a disposable sandbox under the verifier network policy.
     class Verifier
       Verification = Data.define(:reward, :credit, :features, :logs)
 

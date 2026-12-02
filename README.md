@@ -319,7 +319,6 @@ class MyBackend < Lemans::Environment
 
   def download(remote_path, local_path) = @sandbox.get(remote_path, local_path)
 
-  # Phases narrow the network: setup, then the agent's policy, then none for the verifier.
   # IMPORTANT: raise if the policy cannot be enforced
   def switch_network_policy!(policy)
     @sandbox.set_network(policy.mode, hosts: policy.hosts)

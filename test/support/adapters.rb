@@ -5,10 +5,10 @@ require "fileutils"
 # A sandbox made of a Hash, so the phases around verification can be tested without
 # paying for one. It answers only the commands the harness actually issues.
 class TestEnvironment < Lemans::Environment
-  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies
+  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches
 
-  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil)
-    super(image: nil, resources: nil, network: nil)
+  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil, labels: {}, network: nil)
+    super(image: nil, resources: nil, network:, labels:)
     @files = files
     @on_command = on_command
     @fails = fails
@@ -17,9 +17,17 @@ class TestEnvironment < Lemans::Environment
     @uploads = []
     @commands = []
     @timeouts = []
+    @fresh_sandboxes = []
+    @submitted_patches = []
     @policies = []
     @stopped = false
     @trees = 0
+  end
+
+  def fresh(network:, labels:)
+    sandbox = TestEnvironment.new(on_command: @on_command, fails: @fails, refuses: @refuses, crashes: @crashes, network:, labels:)
+    fresh_sandboxes << sandbox
+    sandbox
   end
 
   def start = self
@@ -45,7 +53,10 @@ class TestEnvironment < Lemans::Environment
     end
   end
 
-  def upload(local_path, remote_path) = @uploads << [ local_path.to_s, remote_path.to_s ]
+  def upload(local_path, remote_path)
+    @uploads << [ local_path.to_s, remote_path.to_s ]
+    @submitted_patches << File.binread(local_path) if remote_path == Lemans::Trial::Patch::REMOTE_PATCH
+  end
 
   def download(remote_path, local_path)
     FileUtils.mkdir_p(File.dirname(local_path.to_s))

@@ -10,8 +10,7 @@ class TrialTest < Minitest::Test
     Lemans::Trial.new(load_task, agent:, environment:, store:)
   end
 
-  # The one sandbox of the trial: running the verifier command plants a reward
-  # and a check log, the way a real test.sh would.
+  # Running the verifier command plants a reward and a check log, the way a real test.sh would.
   def sandbox(reward: "1", **)
     TestEnvironment.new(on_command: lambda { |files|
       files["/logs/verifier/reward.txt"] = reward
@@ -47,7 +46,7 @@ class TrialTest < Minitest::Test
     assert_equal 3600, build_trial(sandbox).send(:sandbox_ttl)
 
     with_multistep_task do |task|
-      assert_equal 6000, Lemans::Trial.new(task, agent: "oracle", environment: sandbox).send(:sandbox_ttl)
+      assert_equal 6600, Lemans::Trial.new(task, agent: "oracle", environment: sandbox).send(:sandbox_ttl)
 
       task.config.environment.sandbox_ttl = 300
 
@@ -69,8 +68,11 @@ class TrialTest < Minitest::Test
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
 
-      # The sandbox narrowed to the agent policy, then sealed for verification.
-      assert_equal %w[allowlist none], env.policies.map(&:mode)
+      verifier = env.fresh_sandboxes.fetch(0)
+      assert_equal %w[allowlist], env.policies.map(&:mode)
+      assert_equal %w[none], verifier.policies.map(&:mode)
+      assert_equal "verifier", verifier.labels["lemans.phase"]
+      assert_predicate verifier, :stopped
       assert_predicate env, :stopped
 
       patch = env.commands.grep(/write-tree|diff --binary/)
@@ -92,7 +94,7 @@ class TrialTest < Minitest::Test
     env = sandbox
     Lemans::Trial.new(task, agent: "oracle", environment: env).run
 
-    assert_equal [ "rubygems.org" ], env.policies.last.hosts
+    assert_equal [ "rubygems.org" ], env.fresh_sandboxes.fetch(0).policies.last.hosts
   end
 
   def test_the_credit_lands_on_the_result_next_to_the_reward
@@ -204,6 +206,26 @@ class TrialTest < Minitest::Test
     assert_predicate result, :invalid?
   end
 
+  def test_patch_transfer_failures
+    store = TestStore.new
+    env = sandbox(refuses: /diff --binary/)
+    result = build_trial(env, store:).run
+
+    assert_equal :environment_error, result.status
+    assert_nil result.reward
+    assert_predicate env, :stopped
+    assert_empty env.fresh_sandboxes
+
+    env = sandbox(refuses: /apply --binary --whitespace=nowarn .*agent\.patch/)
+    result = build_trial(env, store:).run
+
+    assert_equal :verifier_error, result.status
+    assert_nil result.reward
+    assert_includes store.files.keys, "agent.patch"
+    assert_predicate env.fresh_sandboxes.fetch(0), :stopped
+    assert_empty env.fresh_sandboxes.first.uploads.map(&:last).grep(%r{\A/tests/})
+  end
+
   def test_a_harness_bug_is_recorded_as_a_crash_not_lost
     env = sandbox
     env.define_singleton_method(:start) { raise "the harness tripped over itself" }
@@ -220,7 +242,12 @@ class TrialTest < Minitest::Test
   def test_a_multistep_trial_verifies_each_step_and_compiles_the_result
     with_multistep_task do |task|
       store = TestStore.new
-      env = sandbox
+      env = TestEnvironment.new(on_command: lambda { |files, command|
+        next unless command.include?("export RUBYOPT=")
+
+        files["/logs/verifier/checks.txt"] = files.fetch("/tmp/previous-release", "first gate")
+        files["/tmp/previous-release"] = "saved release"
+      })
       result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:).run
 
       assert_equal :completed, result.status
@@ -230,8 +257,12 @@ class TrialTest < Minitest::Test
       assert_equal 0, result.usage.steps
       assert_equal %i[environment_setup agent.1 verifier.1 agent.2 verifier], result.phases.map(&:name)
 
-      # Agent policy, sealed for step 1's verification, reopened, sealed again.
-      assert_equal %w[allowlist none allowlist none], env.policies.map(&:mode)
+      assert_equal %w[allowlist], env.policies.map(&:mode)
+      assert_equal 1, env.fresh_sandboxes.size
+      verifier = env.fresh_sandboxes.first
+      assert_equal %w[none], verifier.policies.map(&:mode)
+      assert_predicate verifier, :stopped
+      assert_equal [ store.files.fetch("agent.1.patch"), store.files.fetch("agent.2.patch") ], verifier.submitted_patches
 
       # Indexed artifacts per step, unindexed compilations at the end.
       assert_includes store.files.keys, "agent.1.patch"
@@ -239,15 +270,29 @@ class TrialTest < Minitest::Test
       assert_includes store.files.keys, "agent.patch"
       assert_includes store.files.keys, "verifier.1.log"
       assert_includes store.files.keys, "verifier.log"
-      assert_includes store.files.keys, "checks.1.txt"
-      assert_includes store.files.keys, "checks.txt"
+      assert_equal "first gate", store.files.fetch("checks.1.txt")
+      assert_equal "saved release", store.files.fetch("checks.txt")
+      refute env.files.key?("/tmp/previous-release")
 
       # Step 1's indexed tests shipped under the unindexed remote name.
-      assert_includes env.uploads.map(&:last), "/tests/verification_test.rb"
+      assert_includes verifier.uploads.map(&:last), "/tests/verification_test.rb"
 
-      # Between steps the tree went back to the savepoint and the tests left.
-      assert env.commands.any? { it.include?("checkout-index") }
-      assert_includes env.commands, "rm -rf /tests /logs/verifier"
+      assert_empty env.uploads.map(&:last).grep(%r{\A/tests/})
+      refute env.commands.any? { it.include?("checkout-index") }
+    end
+  end
+
+  def test_a_step_without_a_gate
+    with_multistep_task do |task|
+      task.dir.join("verification_test.1.rb").delete
+      store = TestStore.new
+      env = sandbox
+      result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:).run
+
+      assert_in_delta 1.0, result.reward
+      assert_equal %i[environment_setup agent.1 agent.2 verifier], result.phases.map(&:name)
+      assert_equal 1, env.fresh_sandboxes.size
+      assert_equal [ store.files.fetch("agent.1.patch"), store.files.fetch("agent.2.patch") ], env.fresh_sandboxes.first.submitted_patches
     end
   end
 
@@ -266,6 +311,7 @@ class TrialTest < Minitest::Test
       assert_includes store.files.keys, "agent.1.patch"
       assert_nil store.files["agent.patch"]
       assert_predicate env, :stopped
+      assert_predicate env.fresh_sandboxes.fetch(0), :stopped
     end
   end
 
@@ -434,12 +480,14 @@ class TrialTest < Minitest::Test
         assert_equal 2, result.steps.size
         # Step one's agent did not run again; step two's did, from scratch.
         assert_equal [ nil ], agent.histories
+        assert_equal 1, env.fresh_sandboxes.size
+        assert_equal [ "step one\n", store.read_artifact(result, "agent.2.patch") ], env.fresh_sandboxes.first.submitted_patches
         assert_equal %i[environment_setup agent.1 verifier.1 agent.2 verifier], result.phases.map(&:name)
 
         # The agent's evidence came along; the grading's was produced anew.
         assert_equal "{}", store.read_artifact(result, "trajectory.1.json")
         assert_equal "ran", store.read_artifact(result, "checks.1.txt")
-        refute_equal "step one\n", store.read_artifact(result, "agent.1.patch")
+        assert_equal "step one\n", store.read_artifact(result, "agent.1.patch")
       end
     end
   end
@@ -451,12 +499,15 @@ class TrialTest < Minitest::Test
       source = source_run(task, store, outcome: [ :completed ], reward: 0.0,
                                        phases: [ [ :environment_setup, 0, 10 ], [ :agent, 10, 100 ], [ :verifier, 100, 110 ] ],
                                        artifacts: { "agent.patch" => "the fix\n", "trajectory.json" => "{}" })
-      agent = recording_agent
-      agent.define_singleton_method(:install) { |*| raise "no agent step remains" }
-      result = Lemans::Trial.new(task, agent:, environment: sandbox, store:, restart_from: source, restart_mode: :reverify).run
+      env = sandbox
+      result = Lemans::Agents.stub(:build, ->(*) { flunk "final reverification constructed an agent" }) do
+        Lemans::Trial.new(task, environment: env, store:, restart_from: source, restart_mode: :reverify).run
+      end
 
       assert_in_delta 1.0, result.reward
-      assert_empty agent.histories
+      assert_predicate env, :stopped
+      assert_empty env.fresh_sandboxes
+      assert_equal [ "the fix\n" ], env.submitted_patches
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
       assert_equal "{}", store.read_artifact(result, "trajectory.json")
     end

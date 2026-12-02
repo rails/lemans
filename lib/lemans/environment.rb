@@ -33,6 +33,10 @@ module Lemans
     # constructed with; a backend that cannot honour the policy must raise.
     def start = raise(NotImplementedError)
 
+    def fresh(network:, labels:)
+      self.class.new(image:, resources:, network:, labels:, build_timeout:, ttl:)
+    end
+
     def exec(command, timeout: nil, env: {}) = raise(NotImplementedError)
 
     def upload(local_path, remote_path) = raise(NotImplementedError)
