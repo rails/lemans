@@ -135,7 +135,10 @@ module Lemans
 
         if result.scored? && step_task.verifiable?
           phase(:verifier) do
-            verification = verify_submission!(step_task, pending_patches)
+            replay_verifier_gates!(pending_patches) if restart_mode == :reverify && !@verifier_environment
+            verification = verify_submission!(step_task, pending_patches) do |evidence, path|
+              store&.save_artifact(result, evidence, path: with_step_index(path))
+            end
             store&.save_artifact(result, verification.logs, path: with_step_index("verifier.log"))
 
             if step_task.final_step?
@@ -178,7 +181,24 @@ module Lemans
       Setup.new(task, files: task.setup.files, commands: task.setup.commands, seed: task.seed?).execute!(sandbox)
     end
 
-    def verify_submission!(step_task, pending_patches)
+    def replay_verifier_gates!(patches)
+      last_gate = 0
+      (1...restart_step).each do |step|
+        step_task = task.for_step(step)
+        next unless step_task.verifiable?
+
+        verification = verify_submission!(step_task, patches.shift(step - last_gate))
+        if verification.reward.zero?
+          store.save_artifact(result, verification.logs, path: "replay/step-#{step}/verifier.log")
+          raise VerifierError, "gate scored zero"
+        end
+        last_gate = step
+      rescue VerifierError => e
+        raise VerifierError, "could not rebuild verifier state at step #{step}: #{e.message}"
+      end
+    end
+
+    def verify_submission!(step_task, pending_patches, &evidence_collector)
       if @verifier_environment
         @submitted_patch.restore!
         @verifier_environment.exec!("rm -rf -- #{Shellwords.escape(task.verifier.logs_dir)}")
@@ -196,13 +216,15 @@ module Lemans
 
       pending_patches.each { @submitted_patch.apply!(it) }
       pending_patches.clear
-      @submitted_patch.savepoint! unless step_task.final_step?
-      if verification_only? && task.multistep?
-        store.save_artifact(result, @submitted_patch.collect!, path: "agent.patch")
+      if step_task.final_step?
+        if verification_only? && task.multistep?
+          @submitted_patch.savepoint!
+          store.save_artifact(result, @submitted_patch.compile!, path: "agent.patch")
+        end
+      else
+        @submitted_patch.savepoint!
       end
-      Verifier.new(step_task, @verifier_environment, @verifier_snapshot).verify! do |evidence, path|
-        store&.save_artifact(result, evidence, path: with_step_index(path))
-      end
+      Verifier.new(step_task, @verifier_environment, @verifier_snapshot).verify!(&evidence_collector)
     rescue InfrastructureError => e
       raise VerifierError, e.message
     end

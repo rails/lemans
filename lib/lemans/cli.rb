@@ -108,8 +108,8 @@ module Lemans
     long_desc <<~DESC
       RUN is a run directory or a trial id; every run named restarts under the same options. The new run replays the settled steps' agent patches in a
       fresh sandbox and starts at the next step; the failed run stays as it is. --recover also replays
-      the failed step's partial patch and lets the agent go on from its history; --reverify replays the
-      graded step's patch and runs its verification again.
+      the failed step's partial patch and lets the agent go on from its history. --reverify rebuilds
+      verifier state by replaying earlier gates with their saved patches, then grades the selected step again.
     DESC
     option :bench, default: ".", desc: "Directory holding bench.yml"
     option :runs_dir, default: "./runs", desc: "Directory holding the runs; the new runs go there too"

@@ -512,4 +512,52 @@ class TrialTest < Minitest::Test
       assert_equal "{}", store.read_artifact(result, "trajectory.json")
     end
   end
+
+  def test_reverification_rebuilds_state_at_the_original_gate
+    with_task_dir("migration") do |dir|
+      dir.join("instruction.md").write("---\nmultistep: true\n---\nMigrate.\n---\nPrepare.\n---\nCopy.\n---\nRetire.\n")
+      dir.join("verification_test.2.rb").write("copy checks\n")
+      task = Lemans::TaskDefinition.load_from_directory(load_config, dir)
+      store = Lemans::Stores::FS.new(dir.join("runs"))
+      phases = %i[environment_setup agent.1 agent.2 verifier.2 agent.3 verifier]
+      source = source_run(task, store, steps: 3, outcome: [ :completed ], reward: 0.0,
+                          phases: phases.map.with_index { |name, i| [ name, i, i + 1 ] },
+                          artifacts: { "agent.1.patch" => "prepare", "agent.2.patch" => "copy", "agent.3.patch" => "retire",
+                                       "checks.2.txt" => "original gate evidence" })
+      submissions = []
+      env = TestEnvironment.new(on_command: lambda { |files, command|
+        next unless command.include?("export RUBYOPT=")
+
+        submissions << env.submitted_patches.dup
+        case env.submitted_patches.last
+        when "copy"
+          files["/tmp/state.dump"] = "migrated records"
+          files["/logs/verifier/checks.txt"] = "replayed gate evidence"
+        when "retire"
+          files["/logs/verifier/checks.txt"] = files.fetch("/tmp/state.dump")
+        end
+      })
+      result = Lemans::Trial.new(task, environment: env, store:, restart_from: source, restart_mode: :reverify).run
+
+      assert_equal :completed, result.status
+      assert_in_delta 1.0, result.reward
+      assert_equal [ %w[prepare copy], %w[prepare copy retire] ], submissions
+      assert_empty env.fresh_sandboxes
+      assert_predicate env, :stopped
+      assert_equal phases, result.phases.map(&:name)
+      assert_equal source.usage, result.usage
+      assert_equal "original gate evidence", store.read_artifact(result, "checks.2.txt")
+      assert_equal "migrated records", store.read_artifact(result, "checks.txt")
+
+      broken = sandbox(reward: "0")
+      failed = Lemans::Trial.new(task, environment: broken, store:, restart_from: source, restart_mode: :reverify).run
+
+      assert_equal :verifier_error, failed.status
+      assert_includes failed.detail, "rebuild verifier state at step 2"
+      assert_nil failed.reward
+      assert_equal %w[prepare copy], broken.submitted_patches
+      assert_predicate broken, :stopped
+      assert_equal "the suite ran", store.read_artifact(failed, "replay/step-2/verifier.log")
+    end
+  end
 end
