@@ -20,8 +20,8 @@ agent:
   cost_limit: null
   environment:
     network:
-      mode: allowlist
-      hosts: [chatgpt.com, auth.openai.com]
+      mode: public
+      hosts: null # Clear any allowlist inherited from the parent bench.
 ```
 
 The inherited config supplies the Docker image, setup, and verifier. Preinstalling a pinned Codex CLI version in that image is recommended for faster setup and reliable recovery. If `codex` is absent, the adapter installs it automatically using the Codex installer; setup needs network access to download it.

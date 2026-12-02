@@ -16,13 +16,13 @@
 #   RUN curl -fsSL https://claude.ai/install.sh -o /tmp/claude-install.sh && \
 #       bash /tmp/claude-install.sh && rm /tmp/claude-install.sh
 #
-# The agent phase only needs the API:
+# Give the agent public network access during development tasks.
 #
 #   agent:
 #     environment:
 #       network:
-#         mode: allowlist
-#         hosts: [api.anthropic.com]
+#         mode: public
+#         hosts: null # Clear any allowlist inherited from the parent bench.
 
 require "json"
 require "shellwords"
@@ -289,7 +289,7 @@ class ClaudeCodeAgent < Lemans::Agent
 
   # IS_SANDBOX lets --dangerously-skip-permissions run as root
   def claude_env
-    ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => "1")
+    ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1")
   end
 
   # Token totals over all models of a session. The result's `usage` counts only the main
