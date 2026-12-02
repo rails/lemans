@@ -111,7 +111,7 @@ module Lemans
       completed_runs.count do |run|
         run.task == task.name &&
           run.model == (model || config.agent.model) &&
-          run.agent == config.agent_name &&
+          run.agent == task.config.agent_name &&
           run.profile_digest == task.config.digest &&
           run.task_digest == task.digest &&
           run.scored?

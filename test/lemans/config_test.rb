@@ -20,7 +20,8 @@ class ConfigTest < Minitest::Test
   def test_defaults
     config = Lemans::Config.new
 
-    assert_equal "miniswen", config.agent_name
+    assert_nil config.agent_name
+    assert_empty config.models
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
     assert_equal "daytona", config.backend
