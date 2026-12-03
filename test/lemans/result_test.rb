@@ -116,6 +116,14 @@ class ResultTest < Minitest::Test
     assert_equal 0, restored.usage.steps
   end
 
+  def test_historical_miniswen_adapters
+    data = build_result.as_json.merge(lemans_version: "1.6.0")
+
+    assert_equal "miniswen-remote-exec", Lemans::Result.from_json(data.merge(agent: "miniswen")).agent
+    assert_equal "miniswen", Lemans::Result.from_json(data.merge(agent: "miniswen-installed")).agent
+    assert_equal "miniswen", Lemans::Result.from_json(build_result.as_json.merge(agent: "miniswen")).agent
+  end
+
   def test_reads_legacy_result_json
     data = {
       trial: "t__abc1234", task: "t", agent: "oracle", model: "m",

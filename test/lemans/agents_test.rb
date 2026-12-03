@@ -45,6 +45,6 @@ class AgentsTest < Minitest::Test
       Lemans::Agents.build("nope", profile: Lemans::Config::Agent.new("nope", "some/model"))
     end
 
-    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, miniswen-installed, test-agent)", error.message
+    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, test-agent)", error.message
   end
 end

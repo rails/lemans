@@ -310,7 +310,8 @@ module Lemans
     class << self
       def from_json(data)
         result = new(
-          **data.slice(:task, :agent, :model, :index, :profile_digest, :task_digest),
+          **data.slice(:task, :model, :index, :profile_digest, :task_digest),
+          agent: agent_from(data),
           # 0.2.x releases spell the id `run:`.
           id: data[:trial] || data[:run],
           revision: revision_from(data)
@@ -361,6 +362,14 @@ module Lemans
       end
 
       private
+
+      def agent_from(data)
+        name = data[:agent]
+        return "miniswen" if name == "miniswen-installed"
+        return "miniswen-remote-exec" if name == "miniswen" && Gem::Version.new(data[:lemans_version] || "0") < Gem::Version.new("1.6.1")
+
+        name
+      end
 
       # Legacy files spell revision `bench:`.
       def revision_from(data)
