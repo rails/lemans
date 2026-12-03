@@ -72,6 +72,18 @@ module Lemans
         )
       end
 
+      def restore_paths!(paths)
+        return if paths.empty?
+        raise VerifierError, "restore is declared but no baseline was sealed" unless baseline
+
+        escaped_paths = Shellwords.join(paths)
+        environment.exec!(
+          "cd #{Shellwords.escape(workdir)} && #{git} cat-file -e #{baseline} && " \
+          "rm -rf -- #{escaped_paths} && #{git} checkout #{baseline} -- #{escaped_paths}",
+          timeout:
+        )
+      end
+
       def apply!(contents)
         return if contents.empty?
 

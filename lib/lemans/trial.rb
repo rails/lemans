@@ -52,7 +52,6 @@ module Lemans
       @patch = nil
       @verifier_environment = nil
       @submitted_patch = nil
-      @verifier_snapshot = nil
       @current_step_index = nil
       @recovered_since = nil
     end
@@ -211,7 +210,7 @@ module Lemans
         prepare_environment!(@verifier_environment)
         @verifier_environment.switch_network_policy!(step_task.verifier.environment.network)
         @submitted_patch = Patch.new(task, @verifier_environment)
-        @verifier_snapshot = Snapshot.new(task, @verifier_environment, baseline: @submitted_patch.seal!)
+        @submitted_patch.seal!
       end
 
       pending_patches.each { @submitted_patch.apply!(it) }
@@ -224,7 +223,7 @@ module Lemans
       else
         @submitted_patch.savepoint!
       end
-      Verifier.new(step_task, @verifier_environment, @verifier_snapshot).verify!(&evidence_collector)
+      Verifier.new(step_task, @verifier_environment, @submitted_patch).verify!(&evidence_collector)
     rescue InfrastructureError => e
       raise VerifierError, e.message
     end
