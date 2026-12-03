@@ -199,6 +199,8 @@ module Miniswen
 
       parser.parse!
 
+      raise "--docker and --jail are mutually exclusive" if @docker_id && @jail
+
       return if @refresh_registry
 
       raise "Use -m to specify the model" unless @model
