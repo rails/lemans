@@ -5,6 +5,7 @@ require "shellwords"
 require "tmpdir"
 
 require "miniswen/local"
+require "miniswen/jail/mounts"
 require "miniswen/jail/proxy"
 
 module Miniswen
@@ -31,7 +32,7 @@ module Miniswen
 
       @stdin, @stdout, @stderr, @holder = Open3.popen3(
         { "PATH" => SYSTEM_PATH },
-        "setpriv", "--pdeathsig=KILL", "unshare", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+        "setpriv", "--pdeathsig=KILL", "unshare", "--net", "--mount", "--pid", "--fork", "--kill-child",
         "/bin/bash", "-c", setup,
         chdir: "/", pgroup: true, unsetenv_others: true
       )
@@ -59,14 +60,9 @@ module Miniswen
       workdir=#{Shellwords.escape(@workdir)}
       # Bring loopback up
       ip link set lo up
-      mounts=$(findmnt --raw --noheadings --options rw --output TARGET)
-      while IFS= read -r target; do
-        printf -v target '%b' "$target"
-        [[ -e "$target" ]] || continue
-        mount -i -o remount,bind,ro -- "$target"
-      done <<< "$mounts"
+      #{ruby_command("Miniswen::Jail::Mounts.protect")}
       # Load the proxy helper while its Ruby sources are still visible.
-      #{forwarder_command if @allowed_hosts}
+      #{ruby_command("Miniswen::Jail::Proxy.forward(#{PROXY_PORT}, #{PROXY_SOCKET.inspect})") if @allowed_hosts}
       # Make private temp dirs their own mounts
       mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /run
       #{"touch #{PROXY_SOCKET}\nmount --bind #{Shellwords.escape(@socket)} #{PROXY_SOCKET}" if @socket}
@@ -101,9 +97,8 @@ module Miniswen
       (directories + files).map { File.realpath(it) }.uniq
     end
 
-    def forwarder_command
-      forward = "Miniswen::Jail::Proxy.forward(#{PROXY_PORT}, #{PROXY_SOCKET.inspect})"
-      [ RbConfig.ruby, "-I", File.expand_path("..", __dir__), "-rminiswen/jail", "-e", forward ].map { Shellwords.escape(it) }.join(" ")
+    def ruby_command(code)
+      Shellwords.join([ RbConfig.ruby, "-I", File.expand_path("..", __dir__), "-rminiswen/jail", "-e", code ])
     end
 
     def spawn_arguments(command, env)
