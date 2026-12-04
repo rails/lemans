@@ -37,10 +37,11 @@ class MiniswenAdapterTest < Minitest::Test
 
     agent.install(task, shell)
 
-    assert_equal [
-      "gem list --installed --exact miniswen -v #{Miniswen::VERSION} >/dev/null || gem install miniswen -v #{Miniswen::VERSION} --no-document",
-      "cd / && miniswen _#{Miniswen::VERSION}_ --refresh-registry"
-    ], shell.commands
+    install, refresh = shell.commands
+    assert_includes install, "install -d -m 700 /run/lemans-miniswen"
+    assert_includes install, "gem install miniswen -v #{Miniswen::VERSION} --conservative --bindir /opt/lemans/miniswen/bin"
+    assert_equal "cd / && /opt/lemans/miniswen/bin/miniswen _#{Miniswen::VERSION}_ --refresh-registry", refresh
+    assert_equal [ "/opt/lemans/miniswen" ] * 2, shell.last_exec_env.values_at("GEM_HOME", "GEM_PATH")
   end
 
   def test_a_remote_run_is_downloaded_and_reported_through_the_shared_atif_tail
@@ -51,15 +52,18 @@ class MiniswenAdapterTest < Minitest::Test
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
+    assert_equal [ "/opt/lemans/miniswen", "/opt/lemans/miniswen", "", "" ],
+                 shell.last_exec_env.values_at("GEM_HOME", "GEM_PATH", "RUBYOPT", "RUBYLIB")
+    assert_equal "/opt/lemans/miniswen", shell.last_exec_env.fetch("MINISWEN_RUNNER_DIR")
     assert_in_delta 0.01, response.usage.cost_usd
     assert_equal :model_registry, response.usage.cost_source.name
 
     command = shell.commands.last
 
-    assert command.start_with?("cd / && rm -f /tmp/lemans-miniswen.result.json && miniswen")
+    assert command.start_with?("cd / && /bin/rm -f /run/lemans-miniswen/result.json && /opt/lemans/miniswen/bin/miniswen")
     assert_includes command, "miniswen _#{Miniswen::VERSION}_ -q --no-refresh-registry --jail"
     assert_includes command, "-m openrouter/z-ai/glm-5.2"
-    assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
+    assert_includes command, "--results-path /run/lemans-miniswen/result.json"
     assert_includes command, "--max-steps 100"
     assert_includes command, "--max-output-tokens 0"
     assert_includes command, "--max-cost 5"
