@@ -52,7 +52,7 @@ class UnikraftEnvironment < Lemans::Environment
   def exec(command, timeout: nil, env: {})
     timeout ||= DEFAULT_TIMEOUT
     started = now
-    args = [ "timeout", "--kill-after=2s", timeout.to_s, "/bin/bash", "-c", "exec 2>&1\n#{command}" ]
+    args = [ "/usr/bin/timeout", "--kill-after=2s", timeout.to_s, "/bin/bash", "-c", "exec 2>&1\n#{command}" ]
     info = request(:post, plugin("/commands"), { cmd: args, env: self.env.merge(env), req_timeout_s: 1 })
     path = plugin("/commands/#{info.fetch("uuid")}")
     streams = { "stdout" => "".b, "stderr" => "".b }
@@ -63,7 +63,7 @@ class UnikraftEnvironment < Lemans::Environment
 
         request(:post, "#{path}/logs/release", streams.transform_values(&:bytesize))
       end
-      raise Lemans::InfrastructureError, "unikraft: command did not stop after #{timeout}s" if now > started + timeout + 15
+      raise Lemans::InfrastructureError, "unikraft: command did not stop after #{timeout}s" if timeout.positive? && now > started + timeout + 15
 
       sleep 0.5
       info = request(:get, path)
@@ -82,10 +82,10 @@ class UnikraftEnvironment < Lemans::Environment
       while (chunk = file.read(CHUNK_SIZE))
         request(:post, plugin("/fs/write"), { path: staging, append: true, encoding: "base64", data: Base64.strict_encode64(chunk) })
       end
-      exec!(Shellwords.join([ "mv", "-fT", "--", staging, target ]))
+      exec!(Shellwords.join([ "/bin/mv", "-fT", "--", staging, target ]), env: { "BASH_ENV" => "/dev/null" })
     end
   rescue Lemans::InfrastructureError
-    exec("rm -f -- #{Shellwords.escape(staging)}")
+    exec("/bin/rm -f -- #{Shellwords.escape(staging)}", env: { "BASH_ENV" => "/dev/null" })
     raise
   end
 

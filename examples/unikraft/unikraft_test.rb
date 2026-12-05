@@ -21,6 +21,25 @@ class UnikraftEnvironmentTest < Minitest::Test
     end
   end
 
+  def test_unlimited_command
+    running = environment(Lemans::Config::NetworkPolicy.new)
+    logs = { "stdout" => "", "stderr" => "", "stdout_available" => 0, "stderr_available" => 0, "stdout_first" => 0, "stderr_first" => 0 }
+    request = lambda do |method, _, *args|
+      case method
+      when :post
+        assert_equal %w[/usr/bin/timeout --kill-after=2s 0], args.first.fetch(:cmd).first(3)
+        { "uuid" => "cmd" }
+      when :get then { "exitcode" => 0, "logs" => logs }
+      end
+    end
+    clock = 0
+    running.stub(:request, request) do
+      running.stub(:now, -> { clock += 30 }) do
+        assert_predicate running.exec("work", timeout: 0), :success?
+      end
+    end
+  end
+
   def test_capped_command_resumes_and_preserves_output
     cmds = "/v1/instances/vm/plugins/sandbox/commands"
     logs = ->(s, first) { { stdout: Base64.strict_encode64(s), stdout_first: first, stdout_available: first + s.bytesize,
