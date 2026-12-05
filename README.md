@@ -365,6 +365,7 @@ Override `validate_profile` to raise `Lemans::ConfigError` for unsupported setti
 See [examples](./examples) for real-world extensions:
 
 - [Apple Container backend](./examples/apple-container.rb)
+- [Unikraft Cloud backend](./examples/unikraft.rb)
 - [Claude Code agent](./examples/claude-code.rb)
 - [Codex agent](./examples/codex.rb) uses the host’s ChatGPT login by default. Run `codex -c 'cli_auth_credentials_store="file"' login` on the lemans host, or set `LEMANS_CODEX_AUTH_FILE` to an existing writable login file. Trials share that login and Codex refreshes it there. The plugin uses `OPENAI_API_KEY` only when the login file is missing.
 
