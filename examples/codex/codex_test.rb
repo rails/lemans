@@ -49,6 +49,47 @@ class CodexAgentTest < Minitest::Test
     assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
   end
 
+  def test_install_exec_server
+    profile = Lemans::Config::Agent.new("codex", "test-model")
+    profile.step_limit = profile.exec_timeout = 0
+    agent = build_agent(profile, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
+    sandbox = TestEnvironment.new
+    asset = "codex-exec-server-x86_64-unknown-linux-musl"
+    host_version = [ "codex-cli 1.2.3", Open3.capture2e("true").last ]
+
+    Dir.mktmpdir do |dir|
+      home = Pathname(dir)
+      shell = lambda do |command, **|
+        script = <<~SH
+          uname() { echo x86_64; }
+          curl() { echo "$2" >> "$HOME/requests"; tar -czf - -C "$HOME" #{asset}; }
+          #{command}
+        SH
+        out, err, status = Open3.capture3({ "HOME" => dir, "PATH" => "/usr/bin:/bin", "BASH_ENV" => "/dev/null" }, "bash", "-c", script)
+        Lemans::Environment::ExecResult.new(command:, output: out + err, exit_code: status.exitstatus, duration: 0)
+      end
+      Open3.stub(:capture2e, host_version) do
+        sandbox.stub(:exec, shell) do
+          assert_raises(Lemans::InfrastructureError) { agent.install(nil, sandbox) }
+          installed = home.join(".local/bin/codex-exec-server")
+          refute_path_exists installed
+
+          home.join(asset).write("#!/bin/sh\necho codex-exec-server 1.2.3\n")
+          agent.install(nil, sandbox)
+          assert_predicate installed, :executable?
+          assert_equal [ "https://github.com/openai/codex/releases/download/rust-v1.2.3/#{asset}.tar.gz" ] * 2, home.join("requests").read.lines(chomp: true)
+          home.join("requests").unlink
+          agent.install(nil, sandbox)
+          refute_path_exists home.join("requests")
+
+          installed.write("#!/bin/sh\necho codex-exec-server 1.2.2\n")
+          error = assert_raises(Lemans::ConfigError) { agent.install(nil, sandbox) }
+          assert_equal "codex: executor 1.2.2 does not match host 1.2.3", error.message
+        end
+      end
+    end
+  end
+
   def test_shared_host_login
     profile = load_config.agent
     profile.cost_limit = nil

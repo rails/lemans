@@ -30,7 +30,21 @@ class CodexAgent < Lemans::Agent
     raise Lemans::ConfigError, "codex: host CLI unavailable: #{output}" unless status.success?
 
     @version = output.lines.last.to_s.strip.delete_prefix("codex-cli ")
-    @executor = environment.exec!("export PATH=$HOME/.local/bin:$PATH; command -v codex-exec-server").output.strip
+    @executor = environment.exec!(<<~SH, timeout: 300).output.strip
+      set -e -o pipefail
+      export PATH="$HOME/.local/bin:$PATH"
+      if ! command -v codex-exec-server >/dev/null; then
+        version=#{Shellwords.escape(@version)}
+        asset="codex-exec-server-$(uname -m)-unknown-linux-musl"
+        mkdir -p "$HOME/.local/bin"
+        tmp=$(mktemp "$HOME/.local/bin/.codex-exec-server.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        curl -fsSL "https://github.com/openai/codex/releases/download/rust-v$version/$asset.tar.gz" | tar -xzO "$asset" > "$tmp"
+        chmod 755 "$tmp"
+        mv "$tmp" "$HOME/.local/bin/codex-exec-server"
+      fi
+      command -v codex-exec-server
+    SH
     version = environment.exec!("#{Shellwords.escape(@executor)} --version").output.strip.delete_prefix("codex-exec-server ")
     raise Lemans::ConfigError, "#{NAME}: executor #{version} does not match host #{@version}" unless version == @version
   rescue Errno::ENOENT
