@@ -1,10 +1,8 @@
 # frozen_string_literal: true
 
-require "base64"
 require "json"
 require "open3"
 require "shellwords"
-require "time"
 require "timeout"
 require "tmpdir"
 
@@ -13,9 +11,16 @@ class CodexAgent < Lemans::Agent
 
   def initialize(...)
     super
-    @auth_file = File.expand_path(ENV["LEMANS_CODEX_AUTH_FILE"] || File.join(ENV.fetch("CODEX_HOME", "~/.codex"), "auth.json"))
-
-    @auth_json = auth_snapshot
+    auth_file = File.expand_path(ENV["LEMANS_CODEX_AUTH_FILE"] || File.join(ENV.fetch("CODEX_HOME", "~/.codex"), "auth.json"))
+    if File.exist?(auth_file)
+      @auth_file = auth_file
+    else
+      @api_key = ENV["OPENAI_API_KEY"]
+      if @api_key.to_s.strip.empty?
+        raise Lemans::ConfigError, "codex: run codex -c 'cli_auth_credentials_store=\"file\"' login on the host " \
+                                   "(expected #{auth_file}) or export OPENAI_API_KEY"
+      end
+    end
   end
 
   def install(_task, environment)
@@ -38,7 +43,12 @@ class CodexAgent < Lemans::Agent
       cwd = File.join(dir, "workspace")
       Dir.mkdir(home, 0o700)
       Dir.mkdir(cwd)
-      File.write(File.join(home, "auth.json"), @auth_json, perm: 0o600)
+      if @auth_file
+        File.symlink(@auth_file, File.join(home, "auth.json"))
+        File.symlink(File.join(File.dirname(@auth_file), "auth.lock"), File.join(home, "auth.lock"))
+      else
+        File.write(File.join(home, "auth.json"), JSON.generate(OPENAI_API_KEY: @api_key), perm: 0o600)
+      end
       with_executor(environment) do |argv|
         config = <<~TOML
           include_local = false
@@ -49,8 +59,8 @@ class CodexAgent < Lemans::Agent
           args = #{JSON.generate(argv.drop(1))}
         TOML
         File.write(File.join(home, "environments.toml"), config, perm: 0o600)
-        RPCSession.open(%w[codex app-server --listen stdio://], cwd:,
-                        env: { "CODEX_HOME" => home, "CODEX_EXEC_SERVER_URL" => nil }) do |client|
+        RPCSession.open(%w[codex app-server -c cli_auth_credentials_store="file" --listen stdio://], cwd:,
+                        env: { "CODEX_HOME" => home, "CODEX_EXEC_SERVER_URL" => nil, "OPENAI_API_KEY" => nil }) do |client|
           Timeout.timeout(timeout, Lemans::InfrastructureError, "codex: initialization timed out") do
             client.request("initialize", clientInfo: { name: "lemans", version: Lemans::VERSION },
                                          capabilities: { experimentalApi: true })
@@ -74,33 +84,6 @@ class CodexAgent < Lemans::Agent
   end
 
   def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
-  def auth_snapshot
-    auth = JSON.parse(File.read(@auth_file))
-    tokens = auth.fetch("tokens")
-    payload = tokens.fetch("access_token").split(".").fetch(1)
-    payload += "=" * ((4 - payload.length % 4) % 4)
-    claims = JSON.parse(Base64.urlsafe_decode64(payload))
-    expires_at = Time.at(Integer(claims.fetch("exp"))).utc
-    remaining = expires_at - Time.now
-    if remaining < 10 * 60 * 60
-      raise Lemans::ConfigError, "codex: access token expires at #{expires_at.iso8601} " \
-                                 "(#{(remaining / 3600).round(1)} hours remaining); at least 10 hours are required. " \
-                                 "Refresh the host Codex login, update #{@auth_file}, and rerun the benchmark"
-    end
-
-    auth["auth_mode"] = "chatgptAuthTokens"
-    # Codex requires this field even when the host manages refresh.
-    tokens["refresh_token"] = ""
-    JSON.generate(auth)
-  rescue Errno::ENOENT, Errno::EACCES => e
-    raise Lemans::ConfigError, "codex: cannot use #{@auth_file}: #{e.message}; " \
-                               "run codex -c 'cli_auth_credentials_store=\"file\"' login, " \
-                               "or set LEMANS_CODEX_AUTH_FILE"
-  rescue JSON::ParserError, KeyError, IndexError, ArgumentError, TypeError
-    raise Lemans::ConfigError, "codex: cannot read access-token expiry from #{@auth_file}; " \
-                               "refresh the host Codex login and update this file"
-  end
 
   def with_executor(environment)
     command = [ @executor, "--listen", "stdio" ]

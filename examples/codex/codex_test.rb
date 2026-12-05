@@ -40,10 +40,37 @@ class CodexAgentTest < Minitest::Test
     assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
   end
 
+  def test_shared_host_login
+    profile = load_config.agent
+    profile.cost_limit = nil
+    Dir.mktmpdir do |dir|
+      auth = Pathname(dir).join("host-auth.json")
+      credentials = { "LEMANS_CODEX_AUTH_FILE" => auth.to_s }
+      error = assert_raises(Lemans::ConfigError) { build_agent(profile, credentials) }
+      assert_includes error.message, "export OPENAI_API_KEY"
+
+      auth.write(JSON.generate(tokens: { access_token: "old", refresh_token: "refresh" }))
+      agent = build_agent(profile, credentials.merge("OPENAI_API_KEY" => "unused-api-key"))
+      open = lambda do |_argv, cwd:, env:|
+        home = Pathname(env.fetch("CODEX_HOME"))
+        assert_nil env.fetch("OPENAI_API_KEY")
+        assert_equal auth.realpath, home.join("auth.json").realpath
+        assert_equal auth.dirname.join("auth.lock"), home.join("auth.lock").readlink
+        auth.sub_ext(".new").write(JSON.generate(tokens: { access_token: "new", refresh_token: "rotated" }))
+        File.rename(auth.sub_ext(".new"), auth)
+        assert_equal "rotated", JSON.parse(home.join("auth.json").read).dig("tokens", "refresh_token")
+      end
+      agent.stub(:with_executor, ->(_environment, &block) { block.call([ "executor" ]) }) do
+        CodexAgent::RPCSession.stub(:open, open) { agent.run(nil, nil) }
+      end
+      assert_path_exists auth
+    end
+  end
+
   def test_completed_turn_survives_latency_probe_failure
     config = load_config
     config.agent.cost_limit = nil
-    agent = Class.new(CodexAgent) { def auth_snapshot = "{}" }.new(profile: config.agent, model: config.agent.model)
+    agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
     task = load_task(config)
     totals = { input_tokens: 40, output_tokens: 4, cached_input_tokens: 10 }
     record = { type: "token_usage_record", payload: { response_id: "one", thread_token_usage: totals } }
@@ -60,6 +87,9 @@ class CodexAgentTest < Minitest::Test
       assert_equal :agent, trial.result.phases.last.name
       refute_predicate trial.result.phases.last, :finished?
       home = Pathname(env.fetch("CODEX_HOME"))
+      assert_equal({ "OPENAI_API_KEY" => "example-key" }, JSON.parse(home.join("auth.json").read))
+      assert_equal 0o600, home.join("auth.json").stat.mode & 0o777
+      assert_nil env.fetch("OPENAI_API_KEY")
       assert_includes home.join("environments.toml").read, "include_local = false"
       assert_empty Dir.children(cwd)
       home.join("sessions").mkpath
@@ -92,5 +122,11 @@ class CodexAgentTest < Minitest::Test
     assert_equal 1, result.usage.steps
     assert_equal JSON.generate(record), store.read_artifact(result, "codex.jsonl")
     assert_equal 1.2, JSON.parse(store.read_artifact(result, "agent.result.json")).dig("timing", "codex_turn_seconds")
+  end
+
+  private
+
+  def build_agent(profile, credentials)
+    ENV.stub(:[], credentials.method(:[])) { CodexAgent.new(profile:, model: profile.model) }
   end
 end
