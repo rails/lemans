@@ -38,6 +38,7 @@ class ClaudeCodeAgent < Lemans::Agent
   PATH = "export PATH=$HOME/.local/bin:$PATH;"
   API_HOST = "api.anthropic.com"
   STATE_DIR = "/run/lemans-claude"
+  PROJECTS = "#{STATE_DIR}/config/projects"
   STDERR_PATH = "/run/lemans-claude.stderr"
 
   OUTCOMES = {
@@ -46,15 +47,24 @@ class ClaudeCodeAgent < Lemans::Agent
     "error_max_budget_usd" => :cost_ceiling_reached
   }.freeze
 
+  def self.recoverable? = true
+
   def validate_profile
     raise Lemans::ConfigError, "claude-code requires executor placement" unless placement == "executor"
     raise Lemans::ConfigError, "claude-code: export one of #{CREDENTIALS.join(", ")}" if ENV.slice(*CREDENTIALS).empty?
 
     policy = profile.environment.network
-    return if policy.public? || policy.domains.include?(API_HOST)
+    unless policy.public? || policy.domains.include?(API_HOST)
+      raise Lemans::ConfigError, "claude-code: the agent network must reach #{API_HOST} " \
+                                 "(agent.environment.network: public, or an allowlist listing it)"
+    end
 
-    raise Lemans::ConfigError, "claude-code: the agent network must reach #{API_HOST} " \
-                               "(agent.environment.network: public, or an allowlist listing it)"
+    limits = []
+    limits << "agent.step_limit" if profile.step_limit&.positive?
+    limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
+    limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
+    limits << "agent.cost_limit" if profile.cost_limit
+    warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
   end
 
   def install(_task, environment)
@@ -63,15 +73,30 @@ class ClaudeCodeAgent < Lemans::Agent
   end
 
   def run_on_executor(task, environment, history: nil)
-    id = SecureRandom.uuid
-    finished = environment.exec("{ #{command_for(task, id)}; } 2> #{STDERR_PATH}", timeout:, env: claude_env)
+    prior = Recovery.new(history) if history
+    id = prior&.id || SecureRandom.uuid
+    remaining = timeout
+    if prior
+      remaining -= prior.elapsed if timeout.positive?
+      if timeout.positive? && remaining <= 0
+        return Response.new(outcome: Lemans::Result::Outcome.new(:agent_timeout), usage: prior.usage, trajectory: prior.trajectory, raw_result: prior.result)
+      end
+      prior.restore(environment, PROJECTS)
+    end
+    command = command_for(task, id, resume: !!prior)
+    finished = environment.exec("{ #{command}; } 2> #{STDERR_PATH}", timeout: remaining, env: claude_env)
     report = parse_record(finished.output)
     report = nil unless report && report["type"] == "result"
     files = session_files(environment, id)
     raw = (report || {}).merge("session_id" => id, "requested_model" => model.to_s, "exit_code" => finished.exit_code, "session_files" => files)
+    raw["timing"] = { "executor_elapsed_seconds" => prior&.elapsed.to_f + finished.duration }
+    raw["recovery_cost"] = prior.cost_baseline(raw) if prior
     models = files.values.flat_map { |records| records.filter_map { it.dig("message", "model") if it["type"] == "assistant" } }
-    raw["pricing"] = (models | raw.fetch("modelUsage", {}).keys).to_h { |name| [ name, model_price(name) ] }.compact
+    prices = prior ? prior.result.fetch("pricing", {}).dup : {}
+    (models | raw.fetch("modelUsage", {}).keys).each { |name| prices[name] = model_price(name) unless prices.key?(name) }
+    raw["pricing"] = prices.compact
     trajectory = Trajectory.new(raw)
+    new_responses = trajectory.root_message_ids - prior.trajectory.root_message_ids if prior
 
     if finished.exit_code == 124
       status = :agent_timeout
@@ -81,6 +106,10 @@ class ClaudeCodeAgent < Lemans::Agent
       error = report["result"] || report["subtype"]
     elsif trajectory.steps.none? { !it.dig(:extra, :is_sidechain) }
       error = "claude-code: no native session transcript for #{id}"
+    elsif prior && report["subtype"] == "success" && (report["session_id"] != id || new_responses.empty?)
+      error = "claude-code: no new assistant response in the recovered session"
+    elsif prior && report["subtype"] == "success" && trajectory.steps.none? { it[:metrics] && new_responses.include?(it.dig(:extra, :message_id)) }
+      error = "claude-code: no recorded usage for the recovered response"
     else
       status = OUTCOMES.fetch(report["subtype"])
     end
@@ -96,12 +125,11 @@ class ClaudeCodeAgent < Lemans::Agent
   private
 
   def session_files(environment, id)
-    projects = "#{STATE_DIR}/config/projects"
-    listing = environment.exec!("if [ -d #{projects} ]; then find #{projects} -type f -name '*.jsonl' -print0; fi")
+    listing = environment.exec!("if [ -d #{PROJECTS} ]; then find #{PROJECTS} -type f -name '*.jsonl' -print0; fi")
     files = {}
     listing.output.split("\0").sort.each do |path|
-      relative = path.delete_prefix("#{projects}/")
-      next unless relative.match?(%r{\A[^/]+/(?:#{id}\.jsonl|#{id}/(?:session\.jsonl|(?:[^/]+/)*subagents/[^/]+\.jsonl))\z})
+      relative = path.delete_prefix("#{PROJECTS}/")
+      next unless Recovery.session_path?(relative, id)
 
       Tempfile.create("lemans-claude-session") do |file|
         environment.download(path, file.path)
@@ -142,13 +170,14 @@ class ClaudeCodeAgent < Lemans::Agent
     }
   end
 
-  def command_for(task, id)
-    argv = [ "claude", "-p", task.instruction, "--session-id", id, "--output-format", "json", "--dangerously-skip-permissions",
-             "--setting-sources", "", "--settings", JSON.generate(session_settings), "--max-turns", profile.step_limit ]
+  def command_for(task, id, resume:)
+    prompt = resume ? "Continue the interrupted task in the new sandbox. The saved workspace patch has been applied. " \
+                      "Check what is present and recreate any missing local state you need." : task.instruction
+    argv = [ "claude", "-p", prompt, resume ? "--resume" : "--session-id", id, "--output-format", "json", "--dangerously-skip-permissions",
+             "--setting-sources", "", "--settings", JSON.generate(session_settings) ]
     name, effort = model.to_s.split("#", 2)
     argv += [ "--model", name ] unless name.to_s.empty?
     argv += [ "--effort", effort ] if effort
-    argv += [ "--max-budget-usd", profile.cost_limit ] if profile.cost_limit
     "#{PATH} cd #{Shellwords.escape(task.environment.workdir)} && #{argv.map { Shellwords.escape(it.to_s) }.join(" ")}"
   end
 
@@ -159,5 +188,6 @@ class ClaudeCodeAgent < Lemans::Agent
 end
 
 require_relative "claude-code/trajectory"
+require_relative "claude-code/recovery"
 
 Lemans::Agents.register(ClaudeCodeAgent::NAME, ClaudeCodeAgent)

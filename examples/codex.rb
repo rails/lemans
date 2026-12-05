@@ -88,7 +88,7 @@ class CodexAgent < Lemans::Agent
     limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
     # Cost estimates are available only after Codex exits, so they cannot enforce a budget.
     limits << "agent.cost_limit" if profile.cost_limit
-    warn "codex: cannot enforce #{limits.join(", ")} during a turn" unless limits.empty?
+    warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
   end
 
   def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)

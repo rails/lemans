@@ -54,6 +54,10 @@ class ClaudeCodeAgent::Trajectory
     }
   end
 
+  def root_message_ids
+    @steps.filter_map { it.dig(:extra, :message_id) if it[:llm_call_count].to_i.positive? && !it.dig(:extra, :is_sidechain) }
+  end
+
   def usage
     totals = final_metrics
     Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens].to_i, output_tokens: totals[:total_completion_tokens].to_i,
@@ -196,29 +200,46 @@ class ClaudeCodeAgent::Trajectory
     counts.sum { |key, n| prices[key].to_f * n } / 1_000_000.0
   end
 
-  def total_cost(recorded)
+  def total_cost
     models = @result.fetch("modelUsage", {})
+    recovery = @result["recovery_cost"]
+    return if recovery && recovery["prior_usd"].nil?
+
+    source = :model_registry
     if models.any? { |_, u| u["costBasis"] == "unknown" }
       costs = models.map do |model, u|
-        next unless u["webSearchRequests"].to_i.zero?
-        estimate(model, *u.values_at("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheCreationEphemeral1hInputTokens"))
+        checkpoint = recovery&.dig("checkpoint_model_usage", model) || {}
+        next unless u["webSearchRequests"].to_i == checkpoint["webSearchRequests"].to_i
+        counts = %w[inputTokens outputTokens cacheReadInputTokens cacheCreationInputTokens cacheCreationEphemeral1hInputTokens].map do |key|
+          u[key] - checkpoint[key].to_i if u[key]
+        end
+        estimate(model, *counts)
       end
     elsif @result["total_cost_usd"]
-      @cost_source = Lemans::Result::CostSource.build(name: :claude_code, model: @model)
-      return @result["total_cost_usd"]
+      # On resume Claude's receipt includes the last cost-state it restored.
+      costs = [ @result["total_cost_usd"] - recovery&.fetch("checkpoint_usd").to_f ]
+      source = :claude_code
     else
-      costs = recorded.map { it[:cost_usd] }
+      prior_ids = Array(recovery&.fetch("prior_message_ids")).to_set
+      calls = @steps.select { it[:llm_call_count].to_i.positive? && !prior_ids.include?(it.dig(:extra, :message_id)) }
+      costs = calls.map { it.dig(:metrics, :cost_usd) }
     end
-    return if costs.empty? || costs.any?(&:nil?)
+    return if (costs.empty? && !recovery) || costs.any?(&:nil?)
 
-    @cost_source = Lemans::Result::CostSource.build(name: :model_registry, model: @model, registry: @result.dig("pricing", @model, "registry"))
-    costs.sum
+    prior = recovery&.fetch("prior_usd").to_f
+    previous_source = recovery&.fetch("prior_source", nil)&.to_sym
+    if prior.positive? && previous_source && previous_source != source
+      source = costs.sum.zero? ? previous_source : :mixed
+    end
+    registry = @result.dig("pricing", @model, "registry") unless source == :claude_code
+    @cost_source = Lemans::Result::CostSource.build(name: source, model: @model, registry:)
+    prior + costs.sum
   end
 
   def final_metrics
     @final_metrics ||= begin
       recorded = @steps.filter_map { it[:metrics] }
-      cost = total_cost(recorded)
+      cost = total_cost
       extra = {}
       %w[cache_creation_input_tokens cache_read_input_tokens].each do |key|
         values = recorded.filter_map { it[:extra][key] }
@@ -226,8 +247,8 @@ class ClaudeCodeAgent::Trajectory
       end
       tiers = recorded.filter_map { it[:extra]["service_tier"] }.uniq.sort
       extra[:service_tiers] = tiers unless tiers.empty?
-      extra[:cost_source] = @cost_source.name == :claude_code ? "claude_code_estimate" : "model_registry" if @cost_source
-      extra[:cost_from_cli_result] = true if @cost_source&.name == :claude_code
+      extra[:cost_source] = @cost_source.name == :claude_code ? "claude_code_estimate" : @cost_source.name.to_s if @cost_source
+      extra[:cost_from_cli_result] = true if @cost_source&.name == :claude_code && cost == @result["total_cost_usd"]
       { total_steps: @steps.size, total_prompt_tokens: (recorded.sum { it[:prompt_tokens] } unless recorded.empty?),
         total_completion_tokens: (recorded.sum { it[:completion_tokens] } unless recorded.empty?),
         total_cached_tokens: (recorded.sum { it[:cached_tokens] } unless recorded.empty?), total_cost_usd: cost,

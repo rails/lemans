@@ -30,12 +30,12 @@ class CodexAgentTest < Minitest::Test
 
     profile.placement = nil
     _, warning = capture_io { build_agent(profile, credentials) }
-    assert_equal "codex: cannot enforce agent.step_limit, agent.exec_timeout during a turn\n", warning
+    assert_equal "The codex plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
 
     profile.max_output_tokens = 32
     profile.cost_limit = 1
     _, warning = capture_io { build_agent(profile, credentials) }
-    assert_equal "codex: cannot enforce agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during a turn\n", warning
+    assert_equal "The codex plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
 
     profile.step_limit = profile.exec_timeout = profile.max_output_tokens = 0
     profile.cost_limit = nil
