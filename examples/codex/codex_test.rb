@@ -22,7 +22,7 @@ class CodexAgentTest < Minitest::Test
     profile = Lemans::Config::Agent.new("codex", "test-model")
     credentials = { "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused" }
     assert_equal CodexAgent, Lemans::Agents.lookup("codex")
-    refute_predicate CodexAgent, :recoverable?
+    assert_predicate CodexAgent, :recoverable?
 
     profile.placement = "executor"
     error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
@@ -82,8 +82,8 @@ class CodexAgentTest < Minitest::Test
     task = load_task(config)
     incoming = [
       { id: 1, result: {} }, { id: 2, result: { thread: { id: "thread" } } },
-      { method: "turn/completed", params: { threadId: "thread", turn: { status: "completed", durationMs: 1200 } } },
-      { id: 3, result: {} }
+      { method: "turn/completed", params: { threadId: "thread", turn: { id: "turn", status: "completed", durationMs: 1200 } } },
+      { id: 3, result: { turn: { id: "turn" } } }
     ]
     store = TestStore.new
     environment = TestEnvironment.new(fails: /\Atrue\z/, on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
@@ -154,6 +154,76 @@ class CodexAgentTest < Minitest::Test
     assert_equal [ "delegate" ], child["steps"].map { it["message"] }
     assert_equal "grandchild", child.dig("steps", 0, "observation", "results", 0, "subagent_trajectory_ref", 0, "trajectory_id")
     assert_equal "grandchild", child.dig("subagent_trajectories", 0, "trajectory_id")
+  end
+
+  def test_native_recovery
+    config = load_config
+    config.agent.timeout = 60
+    agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
+    task = load_task(config)
+    root, child = Array.new(2) { SecureRandom.uuid }
+    meta = lambda do |id, source|
+      { type: "session_meta", payload: { id:, source:, timestamp: "2026-01-02T03:04:05.123Z" } }
+    end
+    usage = lambda do |response, input, total, turn = "old"|
+      tokens = { input_tokens: input, output_tokens: 0, cached_input_tokens: 0 }
+      { type: "token_usage_record", payload: { turn_id: turn, response_id: response, usage: tokens, thread_token_usage: tokens.merge(input_tokens: total) } }
+    end
+    model = agent.model.split("#", 2).first
+    price = { input: 2, output: 4, cache_read: 1, cache_write: 2, priced_as: model, registry: "saved" }
+    prior = {
+      thread_id: root, session_id: "original-trial", instruction: task.instruction, model: agent.model, pricing: { model => price },
+      timing: { host_elapsed_seconds: 10.0 }, rollouts: {
+        root => [ meta.call(root, "exec"), usage.call("first", 12, 12) ],
+        child => [ meta.call(child, { subagent: { thread_spawn: { parent_thread_id: root } } }),
+                   { type: "turn_context", payload: { model: } }, usage.call("child", 3, 3) ]
+      }
+    }
+    record_usage = true
+    open = lambda do |_argv, cwd:, env:, &block|
+      home = env.fetch("CODEX_HOME")
+      assert_equal JSON.parse(JSON.generate(prior[:rollouts])), CodexAgent::Rollout.collect(home, root)
+      path = File.join(home, "sessions/2026/01/02/rollout-2026-01-02T03-04-05-#{root}.jsonl")
+      File.open(path, "a") { it.puts JSON.generate(usage.call("second", 5, 17, "new")) } if record_usage
+      input = StringIO.new
+      replies = [ { id: 1, result: {} }, { id: 2, result: { thread: { id: root } } }, { id: 3, result: { turn: { id: "new" } } },
+                  { method: "turn/completed", params: { threadId: root, turn: { id: "old", status: "interrupted" } } },
+                  { method: "turn/completed", params: { threadId: root, turn: { id: "new", status: "completed" } } } ]
+      response = block.call(CodexAgent::RPCSession.new(input, StringIO.new(replies.map { JSON.generate(it) }.join("\n"))))
+      requests = input.string.lines.map { JSON.parse(it) }
+      assert_equal %w[initialize initialized thread/resume turn/start], requests.map { it["method"] }
+      assert_equal root, requests[2].dig("params", "threadId")
+      assert_equal cwd, requests[2].dig("params", "cwd")
+      assert_equal [ { "environmentId" => "task", "cwd" => task.environment.workdir } ], requests[3].dig("params", "environments")
+      assert_includes requests[3].dig("params", "input", 0, "text"), "new sandbox"
+      response
+    end
+    executor = ->(_environment, &block) { block.call([ "docker" ]) }
+    recover = lambda do
+      CodexAgent::RPCSession.stub(:open, open) do
+        agent.stub(:with_executor, executor) { agent.run(task, nil, history: JSON.generate(prior)) }
+      end
+    end
+    response = recover.call
+    assert_equal :completed, response.outcome.status
+    assert_equal 20, response.usage.input_tokens
+    assert_equal 3, response.usage.steps
+    assert_in_delta 0.000040, response.usage.cost_usd, 1e-12
+    assert_equal "saved", response.usage.cost_source.registry
+    saved = JSON.parse(response.raw_result)
+    assert_equal root, saved.fetch("thread_id")
+    assert_operator saved.dig("timing", "host_elapsed_seconds"), :>=, 10.0
+    assert_equal response.usage, CodexAgent::Trajectory.new(saved).usage
+
+    record_usage = false
+    assert_equal "missing host-recorded usage for recovered turn", recover.call.error
+    config.agent.timeout = 10
+    expired = agent.run(task, nil, history: response.raw_result)
+    assert_equal :agent_timeout, expired.outcome.status
+    assert_equal response.usage, expired.usage
+    assert_equal saved.fetch("rollouts"), JSON.parse(expired.raw_result).fetch("rollouts")
+    error = assert_raises(Lemans::ConfigError) { agent.run(task, nil, history: JSON.generate(thread_id: root, usage: {})) }
+    assert_includes error.message, "no saved root rollout"
   end
 
   def test_incomplete_thread_usage

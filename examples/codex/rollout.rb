@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
+require "fileutils"
 require "set"
+require "time"
 
 class CodexAgent::Rollout
   def self.metadata(records)
@@ -10,6 +12,29 @@ class CodexAgent::Rollout
   def self.spawn(metadata)
     source = metadata["source"]
     source.dig("subagent", "thread_spawn") if source.is_a?(Hash) && source["subagent"].is_a?(Hash)
+  end
+
+  def self.restore(home, history)
+    result = JSON.parse(history)
+    rollouts = result["rollouts"] if result.is_a?(Hash)
+    unless rollouts.is_a?(Hash) && rollouts.key?(result["thread_id"])
+      raise Lemans::ConfigError, "codex: agent.result.json has no saved root rollout to recover"
+    end
+
+    rollouts.each do |id, records|
+      meta = metadata(records)
+      unless meta["id"] == id && id.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i)
+        raise Lemans::ConfigError, "codex: invalid thread ID in saved rollout"
+      end
+      time = Time.iso8601(meta.fetch("timestamp")).utc
+      dir = File.join(home, "sessions", time.strftime("%Y/%m/%d"))
+      FileUtils.mkdir_p(dir)
+      path = File.join(dir, "rollout-#{time.strftime("%Y-%m-%dT%H-%M-%S")}-#{id}.jsonl")
+      File.open(path, "w", 0o600) { |file| records.each { file.puts(JSON.generate(it)) } }
+    end
+    result
+  rescue JSON::ParserError, KeyError, ArgumentError => e
+    raise Lemans::ConfigError, "codex: invalid recovery history: #{e.message}"
   end
 
   def self.collect(home, root_id)
