@@ -19,7 +19,8 @@ class CodexAgentTest < Minitest::Test
   end
 
   def test_unsupported_profile_settings
-    profile = load_config.agent
+    profile = Lemans::Config::Agent.new("codex", "test-model")
+    credentials = { "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused" }
     assert_equal CodexAgent, Lemans::Agents.lookup("codex")
     refute_predicate CodexAgent, :recoverable?
 
@@ -28,9 +29,17 @@ class CodexAgentTest < Minitest::Test
     assert_equal "codex does not support executor placement", error.message
 
     profile.placement = nil
+    _, warning = capture_io { build_agent(profile, credentials) }
+    assert_equal "codex: cannot enforce agent.step_limit, agent.exec_timeout during a turn\n", warning
+
+    profile.max_output_tokens = 32
     profile.cost_limit = 1
-    error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
-    assert_includes error.message, "dollar budgets are unsupported"
+    _, warning = capture_io { build_agent(profile, credentials) }
+    assert_equal "codex: cannot enforce agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during a turn\n", warning
+
+    profile.step_limit = profile.exec_timeout = profile.max_output_tokens = 0
+    profile.cost_limit = nil
+    assert_silent { build_agent(profile, credentials) }
   end
 
   def test_codex_placement
@@ -69,7 +78,6 @@ class CodexAgentTest < Minitest::Test
 
   def test_completed_turn_survives_latency_probe_failure
     config = load_config
-    config.agent.cost_limit = nil
     agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
     task = load_task(config)
     totals = { input_tokens: 40, output_tokens: 4, cached_input_tokens: 10 }

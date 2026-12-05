@@ -77,10 +77,13 @@ class CodexAgent < Lemans::Agent
   def validate_profile
     raise Lemans::ConfigError, "#{name} does not support #{placement} placement" unless placement == "host"
 
+    limits = []
+    limits << "agent.step_limit" if profile.step_limit&.positive?
+    limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
+    limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
     # Cost estimates are available only after Codex exits, so they cannot enforce a budget.
-    if profile.cost_limit
-      raise Lemans::ConfigError, "codex: dollar budgets are unsupported; set agent.cost_limit to null and use agent.timeout"
-    end
+    limits << "agent.cost_limit" if profile.cost_limit
+    warn "codex: cannot enforce #{limits.join(", ")} during a turn" unless limits.empty?
   end
 
   def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
