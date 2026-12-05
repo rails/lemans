@@ -3,12 +3,12 @@
 class CodexAgent::Trajectory
   attr_writer :session_id
 
-  def initialize(events:, instruction:, model:, usage:, exit_code:, segments: nil, version: nil, token_usage: nil)
+  def initialize(events:, instruction:, model:, usage:, exit_code:, version:, token_usage:)
     @events = events
     @model = model
     @usage = usage
     @exit_code = exit_code
-    @segments = segments || [ { prompt: instruction, events: events } ]
+    @instruction = instruction
     @version = version
     @token_usage = token_usage
 
@@ -23,7 +23,7 @@ class CodexAgent::Trajectory
                extra: { adapter_version: Lemans::VERSION } },
       steps: steps,
       notes: "Trajectory steps follow Codex items. total_steps counts distinct model responses in the native session log. " \
-             "Prompts come from Lemans. System prompts, timestamps, and per-call usage are not in the event stream.",
+             "Prompts come from Lemans. The ATIF projection omits system prompts, timestamps, and per-call usage.",
       final_metrics: final_metrics,
       extra: stream_info
     }.compact
@@ -34,23 +34,19 @@ class CodexAgent::Trajectory
   def thread_id = @events.find { it["type"] == "thread.started" }&.fetch("thread_id", nil)
 
   def steps
-    @segments.each_with_object([]) do |segment, steps|
-      steps << { step_id: steps.size + 1, source: "user", message: segment.fetch(:prompt) }
-      items(segment.fetch(:events)).each { steps << step_for(it, steps.size + 1) }
-    end
+    steps = [ { step_id: 1, source: "user", message: @instruction } ]
+    items.each { steps << step_for(it, steps.size + 1) }
+    steps
   end
 
-  def items(events)
+  def items
     snapshots = {}
-    turn = 0
-    events.each do |event|
-      turn += 1 if event["type"] == "turn.started"
+    @events.each do |event|
       next unless %w[item.started item.updated item.completed].include?(event["type"])
 
       item = event.fetch("item")
-      key = [ turn, item["id"] ]
       # Updates replace snapshots in place, preserving start order and unfinished items.
-      snapshot = snapshots[key] ||= { item: {}, completed: false }
+      snapshot = snapshots[item["id"]] ||= { item: {}, completed: false }
       snapshot[:item].merge!(item)
       snapshot[:completed] = event["type"] == "item.completed"
     end
@@ -118,16 +114,15 @@ class CodexAgent::Trajectory
 
   def final_metrics
     metrics = { total_steps: @usage.steps }
-    totals = @token_usage ? [ @token_usage ] : @events.select { it["type"] == "turn.completed" }.filter_map { it["usage"] }
-    return metrics if totals.empty?
+    return metrics unless @token_usage
 
     metrics.merge(
       total_prompt_tokens: @usage.input_tokens,
       total_completion_tokens: @usage.output_tokens,
       total_cached_tokens: @usage.cached_tokens,
       total_cost_usd: @usage.cost_usd,
-      extra: { total_reasoning_tokens: totals.sum { it["reasoning_output_tokens"].to_i },
-               total_cache_write_tokens: totals.sum { it["cache_write_input_tokens"].to_i },
+      extra: { total_reasoning_tokens: @token_usage["reasoning_output_tokens"].to_i,
+               total_cache_write_tokens: @token_usage["cache_write_input_tokens"].to_i,
                cost_source: @usage.cost_source&.to_h }.compact
     ).compact
   end

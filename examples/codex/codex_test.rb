@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require_relative "../../../examples/codex/agent"
-Lemans::Agents.unregister("codex")
+require_relative "../codex"
 
 class CodexAgentTest < Minitest::Test
   include BenchFixture
@@ -19,35 +18,47 @@ class CodexAgentTest < Minitest::Test
     assert_raises(Lemans::InfrastructureError) { rpc.read }
   end
 
-  def test_host_only_placement
-    Lemans::Agents.register("codex", CodexAgent)
+  def test_unsupported_profile_settings
     profile = load_config.agent
     assert_equal CodexAgent, Lemans::Agents.lookup("codex")
-    assert_equal "host", CodexAgent.default_placement
-    assert_predicate CodexAgent, :host_placement_supported?
-    refute_predicate CodexAgent, :executor_placement_supported?
     refute_predicate CodexAgent, :recoverable?
 
     profile.placement = "executor"
-    error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:) }
+    error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
     assert_equal "codex does not support executor placement", error.message
-  ensure
-    Lemans::Agents.unregister("codex")
+
+    profile.placement = nil
+    profile.cost_limit = 1
+    error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
+    assert_includes error.message, "dollar budgets are unsupported"
+  end
+
+  def test_codex_placement
+    data = { task: "hello-world", agent: "codex", model: "m/model-a" }
+
+    assert_equal "executor", Lemans::Result.from_json(data).placement
+    assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
   end
 
   def test_completed_turn_survives_latency_probe_failure
     config = load_config
     config.agent.cost_limit = nil
-    agent = Class.new(CodexAgent) { def auth_snapshot = "{}" }.new(profile: config.agent)
+    agent = Class.new(CodexAgent) { def auth_snapshot = "{}" }.new(profile: config.agent, model: config.agent.model)
     task = load_task(config)
     totals = { input_tokens: 40, output_tokens: 4, cached_input_tokens: 10 }
     record = { type: "token_usage_record", payload: { response_id: "one", thread_token_usage: totals } }
     incoming = [
-      { id: 1, result: {} }, { id: 2, error: { message: "unsupported" } }, { id: 3, result: { thread: { id: "thread" } } },
+      { id: 1, result: {} }, { id: 2, result: { thread: { id: "thread" } } },
       { method: "turn/completed", params: { threadId: "thread", turn: { status: "completed", durationMs: 1200 } } },
-      { id: 4, result: {} }
+      { id: 3, result: {} }
     ]
+    store = TestStore.new
+    environment = TestEnvironment.new(fails: /\Atrue\z/, on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
+    trial = Lemans::Trial.new(task, agent:, environment:, store:)
+    home = nil
     open = lambda do |_argv, cwd:, env:, &block|
+      assert_equal :agent, trial.result.phases.last.name
+      refute_predicate trial.result.phases.last, :finished?
       home = Pathname(env.fetch("CODEX_HOME"))
       assert_includes home.join("environments.toml").read, "include_local = false"
       assert_empty Dir.children(cwd)
@@ -56,22 +67,23 @@ class CodexAgentTest < Minitest::Test
       input = StringIO.new
       rpc = CodexAgent::RPCSession.new(input, StringIO.new(incoming.map { JSON.generate(it) }.join("\n")))
       response = block.call(rpc)
+      assert_predicate input, :closed?
       requests = input.string.lines.map { JSON.parse(it) }
-      assert_equal %w[initialize initialized environment/info thread/start turn/start], requests.map { it["method"] }
+      assert_equal %w[initialize initialized thread/start turn/start], requests.map { it["method"] }
       assert_equal [ { "environmentId" => "task", "cwd" => task.environment.workdir } ],
                    requests.find { it["method"] == "thread/start" }.dig("params", "environments")
       response
     end
     executor = ->(_environment, &block) { block.call(%w[docker exec -i test codex-exec-server --listen stdio]) }
-    store = TestStore.new
-    env = TestEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
     result = CodexAgent::RPCSession.stub(:open, open) do
       agent.stub(:with_executor, executor) do
-        agent.stub(:install, nil) { Lemans::Trial.new(task, agent:, environment: env, store:).run }
+        agent.stub(:install, nil) { trial.run }
       end
     end
 
     assert_equal :completed, result.status, result.detail
+    refute_path_exists home
+    assert_equal 1, environment.commands.count("true")
     assert_equal "codex", result.agent
     assert_equal "host", result.placement
     assert_equal "codex", JSON.parse(store.read_artifact(result, "trajectory.json")).dig("agent", "name")

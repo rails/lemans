@@ -134,13 +134,6 @@ class ResultTest < Minitest::Test
     assert_equal "host", Lemans::Result.from_json(current.merge(placement: "host")).placement
   end
 
-  def test_codex_placement
-    data = build_result.as_json.merge(agent: "codex")
-
-    assert_equal "executor", Lemans::Result.from_json(data).placement
-    assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
-  end
-
   def test_reads_legacy_result_json
     data = {
       trial: "t__abc1234", task: "t", agent: "oracle", model: "m",
