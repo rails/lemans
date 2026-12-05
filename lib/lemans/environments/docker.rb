@@ -42,14 +42,19 @@ module Lemans
       def exec(command, timeout: nil, env: {})
         timeout ||= DEFAULT_TIMEOUT
         started = now
-        argv = [ "exec", "--user", "0" ]
-        env = proxy_env.merge(env) if network.allowlist?
-        env.each { |key, value| argv += [ "--env", "#{key}=#{value}" ] }
         # The in-container timeout is what actually kills the process
-        argv += [ container, "timeout", timeout.to_i.to_s, "bash", "-c", command ]
+        argv = exec_argv("timeout", timeout.to_i.to_s, "bash", "-c", command, env:)
 
         exit_code, output = capture("docker", *argv, timeout: timeout + EXEC_SLACK)
         ExecResult.new(command:, exit_code:, output:, duration: (now - started).round(3))
+      end
+
+      def exec_argv(*command, env: {}, interactive: false)
+        argv = [ "exec", "--user", "0" ]
+        argv << "-i" if interactive
+        env = proxy_env.merge(env) if network.allowlist?
+        env.each { |key, value| argv += [ "--env", "#{key}=#{value}" ] }
+        [ *argv, container, *command ]
       end
 
       def upload(local_path, remote_path)

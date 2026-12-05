@@ -14,15 +14,36 @@ module Lemans
       def error? = !error.nil?
     end
 
-    attr_reader :profile, :model
+    attr_reader :profile, :model, :placement
 
     # Whether #run can go on from the history (raw result) of an interrupted run
     def self.recoverable? = false
+
+    def self.host_placement_supported? = false
+
+    def self.executor_placement_supported? = false
+
+    def self.default_placement = host_placement_supported? ? "host" : "executor"
+
+    def with_session(_environment)
+      yield
+    end
+
+    # Use the same transport as tool calls so the trial measures their round trip.
+    def probe_executor(environment)
+      environment.exec!("true", timeout: 5)
+    end
 
     def initialize(profile:, model: nil)
       @profile = profile
 
       @model = model || profile.model
+      @placement = profile.placement || self.class.default_placement
+      supported = case placement
+      when "host" then self.class.host_placement_supported?
+      when "executor" then self.class.executor_placement_supported?
+      end
+      raise ConfigError, "#{name} does not support #{placement} placement" unless supported
     end
 
     def name = self.class::NAME

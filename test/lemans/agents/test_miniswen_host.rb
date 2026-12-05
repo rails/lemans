@@ -4,26 +4,13 @@ require "test_helper"
 
 require "miniswen/testing"
 
-require_relative "../../../examples/miniswen-remote-exec"
-Lemans::Agents.unregister("miniswen-remote-exec")
-
-class MiniswenRemoteExecTest < Minitest::Test
+class MiniswenHostTest < Minitest::Test
   include BenchFixture
   include Miniswen::Testing
 
-  def setup
-    super
-    Lemans::Agents.register("miniswen-remote-exec", Lemans::Agents::MiniswenRemoteExec)
-  end
-
-  def teardown
-    Lemans::Agents.unregister("miniswen-remote-exec")
-    super
-  end
-
   def build_agent(*answers, model: "test", **overrides)
     config = load_config
-    agent = Lemans::Agents.build("miniswen-remote-exec", profile: config.agent, model: model)
+    agent = Lemans::Agents.build("miniswen", profile: config.agent, model: model)
     stub_llm(*answers, **overrides)
     [ agent, load_task(config) ]
   end
@@ -35,7 +22,7 @@ class MiniswenRemoteExecTest < Minitest::Test
     [ response, JSON.parse(JSON.generate(trajectory.to_atif)) ]
   end
 
-  class TransportFailingMiniswen < Lemans::Agents::MiniswenRemoteExec
+  class TransportFailingMiniswen < Lemans::Agents::Miniswen
     private
 
     def agent_for(environment, **)
@@ -48,8 +35,21 @@ class MiniswenRemoteExecTest < Minitest::Test
     end
   end
 
+  def test_defaults_to_host_without_an_executor_install
+    agent, task = build_agent(SUBMIT)
+    env = TestEnvironment.new
+    agent.install(task, env)
+
+    assert_predicate agent.class, :host_placement_supported?
+    assert_predicate agent.class, :executor_placement_supported?
+    assert_instance_of Lemans::Agents::Miniswen, agent
+    assert_equal "host", agent.placement
+    assert_empty env.commands
+  end
+
   def test_a_model_call_failure_returns_the_trajectory_as_evidence
     config = load_config
+    config.agent.placement = "host"
     agent = TransportFailingMiniswen.new(profile: config.agent, model: "test")
     task = load_task(config)
 
@@ -69,14 +69,14 @@ class MiniswenRemoteExecTest < Minitest::Test
     agent, task = build_agent("ls /app")
     profile = agent.profile.dup
     profile.step_limit = 1
-    agent = Lemans::Agents.build("miniswen-remote-exec", profile:, model: "test")
+    agent = Lemans::Agents.build("miniswen", profile:, model: "test")
     first, = run_agent(agent, task)
 
     assert_equal "step_limit", JSON.parse(first.raw_result)["status"]
 
     stub_llm(SUBMIT)
     profile.step_limit = 5
-    resumed = Lemans::Agents.build("miniswen-remote-exec", profile:, model: "test").run(task, FakeEnv.new, history: first.raw_result)
+    resumed = Lemans::Agents.build("miniswen", profile:, model: "test").run(task, FakeEnv.new, history: first.raw_result)
 
     assert_predicate resumed.outcome, :completed?
     assert_equal 2, resumed.usage.steps
@@ -116,7 +116,7 @@ class MiniswenRemoteExecTest < Minitest::Test
 
     assert_equal call_id, observation_step.dig("observation", "results", 0, "source_call_id")
     assert_equal 200, trajectory.dig("final_metrics", "total_prompt_tokens")
-    assert_equal "miniswen-remote-exec", trajectory.dig("agent", "name")
+    assert_equal "miniswen", trajectory.dig("agent", "name")
   end
 
   def test_thinking_travels_into_the_trajectory
@@ -168,7 +168,8 @@ class MiniswenRemoteExecTest < Minitest::Test
 
   def test_the_profile_config_reaches_the_loop_mini_style
     config = load_config
-    agent = Lemans::Agents.build("miniswen-remote-exec", profile: config.agent)
+    config.agent.placement = "host"
+    agent = Lemans::Agents.build("miniswen", profile: config.agent)
     loop_config = agent.send(:agent_for, FakeEnv.new)
 
     assert_equal 100, loop_config.instance_variable_get(:@max_steps)

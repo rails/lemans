@@ -20,10 +20,14 @@ class AgentsTest < Minitest::Test
 
     agent = Lemans::Agents.build(TestAgent::NAME, profile: config, model: "other/model")
 
+    assert_equal "executor", agent.placement
     assert_instance_of TestAgent, agent
     assert_equal "other/model", agent.model
     assert_includes Lemans::Agents.names, TestAgent::NAME
     assert_instance_of Lemans::Agents::Oracle, Lemans::Agents.build("oracle", profile: config)
+
+    config.placement = "host"
+    assert_raises(Lemans::ConfigError) { Lemans::Agents.build(TestAgent::NAME, profile: config) }
   end
 
   def test_override_builtin

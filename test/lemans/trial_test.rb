@@ -65,6 +65,8 @@ class TrialTest < Minitest::Test
       assert_in_delta 1.0, result.reward
       assert_in_delta 0.0, result.usage.cost_usd
       assert_equal "oracle", result.agent
+      assert_equal "executor", result.placement
+      refute result.as_json.key?(:executor_latency_ms)
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
 
@@ -85,6 +87,26 @@ class TrialTest < Minitest::Test
 
       assert_equal "the suite ran", run_dir.join("verifier.log").read
       assert_equal "ran", run_dir.join("checks.txt").read
+    end
+  end
+
+  def test_host_latency_is_measured_once_outside_agent_phases
+    with_multistep_task do |task|
+      task.config.agent.placement = "host"
+      agent = Lemans::Agents.build("miniswen", profile: task.config.agent)
+      trial = Lemans::Trial.new(task, agent:, environment: sandbox)
+      observations = []
+      probe = ->(_) { observations << trial.result.phases.last.name; assert_predicate trial.result.phases.last, :finished? }
+      times = [ 0, 0.003, 1, 1.100, 2, 2.001, 3, 3.004, 4, 4.002 ]
+      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
+      trial.stub(:monotonic, -> { times.shift }) do
+        agent.stub(:probe_executor, probe) { agent.stub(:run, response) { trial.run } }
+      end
+
+      assert_equal :completed, trial.result.status, trial.result.detail
+      assert_equal [ :environment_setup ] * 5, observations
+      assert_equal 2, trial.result.steps.size
+      assert_in_delta 3.0, trial.result.as_json.fetch(:executor_latency_ms)
     end
   end
 
@@ -339,6 +361,18 @@ class TrialTest < Minitest::Test
     assert_nil store.files["verifier.log"]
   end
 
+  def test_restart_placement_preserves_the_bench_profile
+    task = load_task
+    task.config.agent.placement = "executor"
+    source = Lemans::Result.from_task(task, model: task.config.models.first, agent: "miniswen")
+    source.placement = "host"
+
+    trial = Lemans::Trial.new(task, restart_from: source, environment: sandbox)
+
+    assert_equal "host", trial.result.placement
+    assert_equal "executor", task.config.agent.placement
+  end
+
   def test_a_restart_replays_the_settled_steps_and_continues
     with_multistep_task do |task|
       Dir.mktmpdir do |dir|
@@ -500,6 +534,8 @@ class TrialTest < Minitest::Test
                                        phases: [ [ :environment_setup, 0, 10 ], [ :agent, 10, 100 ], [ :verifier, 100, 110 ] ],
                                        artifacts: { "agent.patch" => "the fix\n", "trajectory.json" => "{}" })
       env = sandbox
+      source.placement = "host"
+      source.executor_latency = 0.125
       result = Lemans::Agents.stub(:build, ->(*) { flunk "final reverification constructed an agent" }) do
         Lemans::Trial.new(task, environment: env, store:, restart_from: source, restart_mode: :reverify).run
       end
@@ -507,6 +543,8 @@ class TrialTest < Minitest::Test
       assert_in_delta 1.0, result.reward
       assert_predicate env, :stopped
       assert_empty env.fresh_sandboxes
+      assert_equal "host", result.placement
+      assert_in_delta 0.125, result.executor_latency
       assert_equal [ "the fix\n" ], env.submitted_patches
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
       assert_equal "{}", store.read_artifact(result, "trajectory.json")

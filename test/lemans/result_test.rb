@@ -97,6 +97,8 @@ class ResultTest < Minitest::Test
 
   def test_json_round_trip
     result = build_result
+    result.placement = "host"
+    result.executor_latency = 0.01525
     result.phase_started(:agent)
     result.phase_finished(:agent)
     result.completed!(:completed, Lemans::Result::Usage.zero)
@@ -105,6 +107,9 @@ class ResultTest < Minitest::Test
     data = JSON.parse(JSON.generate(result.as_json), symbolize_names: true)
     restored = Lemans::Result.from_json(data)
 
+    assert_equal "host", restored.placement
+    assert_in_delta 15.25, data[:executor_latency_ms]
+    assert_in_delta result.executor_latency, restored.executor_latency
     assert_equal Lemans::VERSION, data[:lemans_version]
     assert_equal result.id, restored.id
     assert_equal 1, restored.index
@@ -119,9 +124,21 @@ class ResultTest < Minitest::Test
   def test_historical_miniswen_adapters
     data = build_result.as_json.merge(lemans_version: "1.6.0")
 
-    assert_equal "miniswen-remote-exec", Lemans::Result.from_json(data.merge(agent: "miniswen")).agent
-    assert_equal "miniswen", Lemans::Result.from_json(data.merge(agent: "miniswen-installed")).agent
-    assert_equal "miniswen", Lemans::Result.from_json(build_result.as_json.merge(agent: "miniswen")).agent
+    { "miniswen" => "host", "miniswen-installed" => "executor", "miniswen-remote-exec" => "host" }.each do |name, placement|
+      result = Lemans::Result.from_json(data.merge(agent: name))
+      assert_equal "miniswen", result.agent
+      assert_equal placement, result.placement
+    end
+    current = build_result.as_json.merge(agent: "miniswen")
+    assert_equal "executor", Lemans::Result.from_json(current).placement
+    assert_equal "host", Lemans::Result.from_json(current.merge(placement: "host")).placement
+  end
+
+  def test_codex_placement
+    data = build_result.as_json.merge(agent: "codex")
+
+    assert_equal "executor", Lemans::Result.from_json(data).placement
+    assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
   end
 
   def test_reads_legacy_result_json
@@ -137,6 +154,8 @@ class ResultTest < Minitest::Test
     assert_equal :completed, result.status
     assert_predicate result, :scored?
     assert_in_delta 1.0, result.credit
+    assert_nil result.placement
+    assert_nil result.executor_latency
     assert_in_delta 12.3, result.duration
     assert_equal "abc", result.revision.commit
     assert_equal %i[environment_setup], result.phases.map(&:name)

@@ -11,6 +11,11 @@ module Lemans
 
           conf = new(data["name"], data["model"])
 
+          unless (placement = data["placement"]).nil?
+            raise ConfigError, "agent.placement must be host or executor (got #{placement.inspect})" unless %w[host executor].include?(placement)
+
+            conf.placement = placement
+          end
           conf.step_limit = integer!(data["step_limit"]) if data["step_limit"]
           conf.cost_limit = float!(data["cost_limit"]) if data["cost_limit"]
           conf.timeout = seconds!(data["timeout"]) if data["timeout"]
@@ -25,7 +30,7 @@ module Lemans
         end
       end
 
-      attr_accessor :name, :models, :timeout,
+      attr_accessor :name, :placement, :models, :timeout,
                     :step_limit, :cost_limit, :exec_timeout, :max_output_tokens,
                     :environment
 
@@ -34,6 +39,7 @@ module Lemans
       def to_h
         {
           "name" => name,
+          "placement" => placement,
           "model" => models,
           "timeout" => timeout,
           "step_limit" => step_limit,

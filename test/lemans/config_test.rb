@@ -233,6 +233,7 @@ class ConfigTest < Minitest::Test
       root.join("tasks/heavy/bench.yml").write(<<~YAML)
         agent:
           timeout: 3h
+          placement: host
           environment:
             network: { hosts: [openrouter.ai, rubygems.org] }
       YAML
@@ -246,6 +247,8 @@ class ConfigTest < Minitest::Test
       assert_equal light.instruction, heavy.instruction
       assert_in_delta 1800, light.config.agent.timeout
       assert_in_delta 10_800, heavy.config.agent.timeout
+      assert_equal "host", heavy.config.agent.placement
+      assert_nil light.config.agent.placement
       assert_equal 100, heavy.config.agent.step_limit
       assert_equal %w[openrouter.ai rubygems.org], heavy.config.agent.environment.network.hosts
       assert_equal [ "openrouter.ai" ], config.agent.environment.network.hosts
