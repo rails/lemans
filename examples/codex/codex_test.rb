@@ -80,8 +80,6 @@ class CodexAgentTest < Minitest::Test
     config = load_config
     agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
     task = load_task(config)
-    totals = { input_tokens: 40, output_tokens: 4, cached_input_tokens: 10 }
-    record = { type: "token_usage_record", payload: { response_id: "one", thread_token_usage: totals } }
     incoming = [
       { id: 1, result: {} }, { id: 2, result: { thread: { id: "thread" } } },
       { method: "turn/completed", params: { threadId: "thread", turn: { status: "completed", durationMs: 1200 } } },
@@ -101,7 +99,7 @@ class CodexAgentTest < Minitest::Test
       assert_includes home.join("environments.toml").read, "include_local = false"
       assert_empty Dir.children(cwd)
       home.join("sessions").mkpath
-      home.join("sessions/rollout-thread.jsonl").write(JSON.generate(record))
+      write_rollouts(home.join("sessions"), task.instruction)
       input = StringIO.new
       rpc = CodexAgent::RPCSession.new(input, StringIO.new(incoming.map { JSON.generate(it) }.join("\n")))
       response = block.call(rpc)
@@ -126,15 +124,142 @@ class CodexAgentTest < Minitest::Test
     assert_equal "host", result.placement
     assert_equal "codex", JSON.parse(store.read_artifact(result, "trajectory.json")).dig("agent", "name")
     assert_nil result.executor_latency
-    assert_equal 40, result.usage.input_tokens
-    assert_equal 1, result.usage.steps
+    assert_equal 50, result.usage.input_tokens
+    assert_equal 3, result.usage.steps
     refute_includes store.artifacts(result), "codex.jsonl"
-    agent_result = JSON.parse(store.read_artifact(result, "agent.result.json"))
-    assert_equal 40, agent_result.dig("usage", "input_tokens")
-    assert_equal 1.2, agent_result.dig("timing", "codex_turn_seconds")
+    raw = JSON.parse(store.read_artifact(result, "agent.result.json"))
+    assert_equal %w[child grandchild thread], raw.fetch("rollouts").keys.sort
+    assert_equal 50, raw.dig("usage", "input_tokens")
+    assert_equal 1.2, raw.dig("timing", "codex_turn_seconds")
+
+    replay = CodexAgent::Trajectory.new(raw)
+    atif = JSON.parse(store.read_artifact(result, "trajectory.json"))
+    assert_equal atif, JSON.parse(JSON.generate(replay.to_atif))
+    assert_equal JSON.parse(JSON.generate(result.usage.as_json)), JSON.parse(JSON.generate(replay.usage.as_json))
+    assert_empty ATIFSchema.errors(atif)
+    assert_equal result.id, atif["session_id"]
+    assert_equal 2, atif.dig("final_metrics", "total_steps")
+    assert_equal 3, atif.dig("final_metrics", "extra", "model_calls")
+    assert_equal 50, atif.dig("final_metrics", "total_prompt_tokens")
+    parent_call = atif.fetch("steps").last
+    assert_equal 1, parent_call["llm_call_count"]
+    assert_equal 40, parent_call.dig("metrics", "prompt_tokens")
+    assert_equal "plan", parent_call["reasoning_content"]
+    assert_equal %w[functions.exec_command multi_agent_v1.spawn_agent], parent_call.fetch("tool_calls").map { it["function_name"] }
+    assert_equal %w[spawn cmd], parent_call.dig("observation", "results").map { it["source_call_id"] }
+    assert_equal "child", parent_call.dig("observation", "results", 0, "subagent_trajectory_ref", 0, "trajectory_id")
+    child = atif.fetch("subagent_trajectories").fetch(0)
+    assert_equal 10, child.dig("final_metrics", "total_prompt_tokens")
+    assert_equal "child-model", child.dig("agent", "model_name")
+    assert_equal [ "delegate" ], child["steps"].map { it["message"] }
+    assert_equal "grandchild", child.dig("steps", 0, "observation", "results", 0, "subagent_trajectory_ref", 0, "trajectory_id")
+    assert_equal "grandchild", child.dig("subagent_trajectories", 0, "trajectory_id")
+  end
+
+  def test_incomplete_thread_usage
+    Dir.mktmpdir do |dir|
+      sessions = Pathname(dir).join("sessions")
+      sessions.mkpath
+      write_rollouts(sessions, "task")
+      rollouts = CodexAgent::Rollout.collect(dir, "thread")
+      raw = { "thread_id" => "thread", "model" => "m", "instruction" => "task", "pricing" => {}, "rollouts" => rollouts }
+      rollouts.fetch("grandchild").reject! { it["type"] == "token_usage_record" }
+      replay = CodexAgent::Trajectory.new(raw)
+      assert_nil replay.usage
+      assert_nil replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
+      assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
+
+      # A legacy token_count supplies cumulative tokens, but has no response ID.
+      tokens = { "input_tokens" => 3, "cached_input_tokens" => 2, "output_tokens" => 4 }
+      rollouts.fetch("grandchild") << { "type" => "event_msg", "payload" => { "type" => "token_count",
+        "info" => { "total_token_usage" => tokens, "last_token_usage" => tokens } } }
+      replay = CodexAgent::Trajectory.new(raw)
+      assert_equal 50, replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
+      assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
+      assert_nil replay.usage
+
+      rollouts.delete("child")
+      replay = CodexAgent::Trajectory.new(raw)
+      assert_equal [ "child" ], replay.to_atif.dig(:extra, :missing_subagents)
+      assert_nil replay.usage
+    end
+  end
+
+  def test_code_mode_spawn
+    spawn = { id: "dispatch", type: "CollabAgentToolCall", tool: "spawn_agent", status: "completed", receiver_thread_ids: [ "child" ] }
+    raw = JSON.parse(JSON.generate(thread_id: "root", model: "model", rollouts: {
+      root: [
+        { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "outer", input: "code" } },
+        { type: "token_usage_record", payload: { response_id: "root-response" } },
+        { type: "event_msg", payload: { type: "item_completed", item: spawn } }
+      ],
+      child: [
+        { type: "session_meta", payload: { id: "child", source: { subagent: { thread_spawn: { parent_thread_id: "root" } } } } },
+        { type: "token_usage_record", payload: { response_id: "child-response" } }
+      ]
+    }))
+    atif = CodexAgent::Trajectory.new(raw).to_atif
+    assert_equal 2, atif.dig(:final_metrics, :extra, :model_calls)
+    assert_equal [ 1, 0 ], atif[:steps].map { it[:llm_call_count] }
+    assert_equal "spawn_agent", atif.dig(:steps, 1, :tool_calls, 0, :function_name)
+    assert_equal "child", atif.dig(:steps, 1, :observation, :results, 0, :subagent_trajectory_ref, 0, :trajectory_id)
+    assert_empty ATIFSchema.errors(JSON.parse(JSON.generate(atif)))
+  end
+
+  def test_replay_uses_recorded_model_prices
+    Dir.mktmpdir do |dir|
+      sessions = Pathname(dir).join("sessions")
+      sessions.mkpath
+      write_rollouts(sessions, "task")
+      prices = [ "parent-model", "child-model" ].zip([ 1.0, 2.0 ]).to_h do |id, rate|
+        [ id, { "input" => rate, "output" => 3.0, "cache_read" => 0.5, "cache_write" => rate,
+                "priced_as" => "openai/#{id}", "registry" => "fixture" } ]
+      end
+      raw = { "thread_id" => "thread", "model" => "parent-model", "pricing" => prices, "rollouts" => CodexAgent::Rollout.collect(dir, "thread") }
+      replay = CodexAgent::Trajectory.new(raw)
+      # 38 uncached parent tokens, 6 uncached child tokens, 6 cache reads and 12 output tokens.
+      assert_in_delta 0.000089, replay.usage.cost_usd, 1e-12
+      assert_equal "fixture", replay.usage.cost_source.registry
+      assert_in_delta 0.000051, replay.to_atif.dig(:steps, 1, :metrics, :cost_usd), 1e-12
+      prices.delete("child-model")
+      replay = CodexAgent::Trajectory.new(raw)
+      assert_nil replay.usage.cost_usd
+      assert_equal 50, replay.usage.input_tokens
+    end
   end
 
   private
+
+  def write_rollouts(dir, instruction)
+    write = lambda do |id, records|
+      dir.join("rollout-#{id}.jsonl").write(records.each_with_index.map { |r, i| JSON.generate(r.merge(ordinal: i)) }.join("\n"))
+    end
+    meta = lambda do |id, parent = nil, boundary = nil|
+      source = parent ? { subagent: { thread_spawn: { parent_thread_id: parent, agent_path: "/#{id}" } } } : "exec"
+      { type: "session_meta", payload: { id:, source:, subagent_history_start_ordinal: boundary }.compact }
+    end
+    context = ->(model) { { type: "turn_context", payload: { model: } } }
+    item = ->(type, **fields) { { type: "response_item", payload: { type:, **fields } } }
+    message = ->(role, text) { item.call("message", role:, content: [ { text: } ]) }
+    usage = lambda do |id, input|
+      total = { input_tokens: input, output_tokens: 4, cached_input_tokens: 2 }
+      { type: "token_usage_record", payload: { thread_id: id, response_id: "#{id}-response", usage: total, thread_token_usage: total } }
+    end
+    spawn = item.call("function_call", namespace: "multi_agent_v1", name: "spawn_agent", call_id: "spawn", arguments: "{}")
+    write.call("thread", [
+      meta.call("thread"), message.call("user", instruction), item.call("reasoning", summary: [ { text: "plan" } ]),
+      item.call("function_call", name: "exec_command", namespace: "functions", call_id: "cmd", arguments: '{"cmd":"pwd"}'),
+      spawn, usage.call("thread", 40), item.call("function_call_output", call_id: "spawn", output: '{"agent_id":"child"}'),
+      item.call("function_call_output", call_id: "cmd", output: "/task"), usage.call("thread", 40)
+    ])
+    write.call("child", [
+      meta.call("child", "thread", 3), message.call("assistant", "copied"), usage.call("thread", 40),
+      context.call("child-model"), message.call("assistant", "delegate"), spawn, usage.call("child", 7),
+      item.call("function_call_output", call_id: "spawn", output: [ { type: "input_text", text: '{"task_name":"/grandchild"}' } ])
+    ])
+    write.call("grandchild", [ meta.call("grandchild", "child"), context.call("child-model"), message.call("assistant", "done"), usage.call("grandchild", 3) ])
+    write.call("unrelated", [ meta.call("unrelated"), usage.call("unrelated", 900) ])
+  end
 
   def build_agent(profile, credentials)
     ENV.stub(:[], credentials.method(:[])) { CodexAgent.new(profile:, model: profile.model) }

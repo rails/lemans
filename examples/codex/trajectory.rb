@@ -1,136 +1,100 @@
 # frozen_string_literal: true
 
 class CodexAgent::Trajectory
-  attr_writer :session_id
+  attr_accessor :session_id
 
-  def initialize(events:, instruction:, model:, usage:, exit_code:, version:, token_usage:)
-    @events = events
-    @model = model
-    @usage = usage
-    @exit_code = exit_code
-    @instruction = instruction
-    @version = version
-    @token_usage = token_usage
-
-    @session_id = thread_id
+  def initialize(result)
+    @result = result
+    @root_id = result["thread_id"]
+    @session_id = result["session_id"] || @root_id
+    @prices = result.fetch("pricing", {})
+    @priced_models = []
+    records = result.fetch("rollouts") { raise ArgumentError, "Codex result has no saved rollouts to replay" }
+    @children = records.keys.reject { it == @root_id }.group_by do |id|
+      CodexAgent::Rollout.spawn(CodexAgent::Rollout.metadata(records.fetch(id)))&.dig("parent_thread_id")
+    end
+    @document, = build(@root_id)
+    if @document.dig(:final_metrics, :total_cost_usd) && @priced_models.any?
+      rates = @priced_models.uniq.map { @prices.fetch(it) }
+      @cost_source = Lemans::Result::CostSource.build(name: :model_registry, model: @result["model"],
+                                                      priced_as: rates.map { it.fetch("priced_as") }.join(", "),
+                                                      registry: rates.first.fetch("registry"))
+      @document[:final_metrics][:extra][:cost_source] = @cost_source.to_h
+    end
   end
 
   def to_atif
-    {
-      schema_version: "ATIF-v1.7",
-      session_id: @session_id,
-      agent: { name: CodexAgent::NAME, version: @version || "unknown", model_name: @model,
-               extra: { adapter_version: Lemans::VERSION } },
-      steps: steps,
-      notes: "Trajectory steps follow Codex items. total_steps counts distinct model responses in the native session log. " \
-             "Prompts come from Lemans. The ATIF projection omits system prompts, timestamps, and per-call usage.",
-      final_metrics: final_metrics,
-      extra: stream_info
-    }.compact
+    outcome = @result["outcome"]
+    exit_code = { "completed" => 0, "agent_timeout" => 124, "agent_error" => 1 }[outcome]
+    extra = { codex_thread_id: @root_id, status: outcome == "completed" ? "turn.completed" : "incomplete",
+              turn_status: @result["status"], outcome:, exit_code:, error: @result["error"] }.compact
+    @document.merge(session_id:, extra: @document.fetch(:extra, {}).merge(extra),
+                    notes: "Token and cost totals include subagents. Costs are estimates using the recorded model prices.").compact
+  end
+
+  def usage
+    metrics = @document.fetch(:final_metrics)
+    input, output, cached, cost = metrics.values_at(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens, :total_cost_usd)
+    calls = metrics.dig(:extra, :model_calls)
+    return unless input && output && cached && calls
+
+    Lemans::Result::Usage.new(input_tokens: input, output_tokens: output, cached_tokens: cached,
+                              steps: calls, cost_usd: cost, cost_source: @cost_source)
   end
 
   private
 
-  def thread_id = @events.find { it["type"] == "thread.started" }&.fetch("thread_id", nil)
-
-  def steps
-    steps = [ { step_id: 1, source: "user", message: @instruction } ]
-    items.each { steps << step_for(it, steps.size + 1) }
-    steps
-  end
-
-  def items
-    snapshots = {}
-    @events.each do |event|
-      next unless %w[item.started item.updated item.completed].include?(event["type"])
-
-      item = event.fetch("item")
-      # Updates replace snapshots in place, preserving start order and unfinished items.
-      snapshot = snapshots[item["id"]] ||= { item: {}, completed: false }
-      snapshot[:item].merge!(item)
-      snapshot[:completed] = event["type"] == "item.completed"
-    end
-    snapshots.values
-  end
-
-  def step_for(snapshot, step_id)
-    item = snapshot[:item]
-    step = {
-      step_id: step_id, source: "agent", message: "",
-      extra: { codex_item_id: item["id"], codex_item_type: item["type"],
-               status: item["status"], completed: snapshot[:completed] }.compact
+  def build(id)
+    root = id == @root_id
+    records = @result.fetch("rollouts").fetch(id, [])
+    rollout = CodexAgent::Rollout.new(records, id:, prices: @prices, model: (@result.fetch("model").split("#", 2).first if root),
+                                      instruction: (@result["instruction"] if root), rpc_usage: (rpc_usage if root))
+    tokens = rollout.totals
+    @priced_models.concat(rollout.priced_models)
+    totals = {
+      total_prompt_tokens: tokens&.fetch("input_tokens", nil), total_completion_tokens: tokens&.fetch("output_tokens", nil),
+      total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), total_cost_usd: rollout.cost(tokens),
+      total_reasoning_tokens: tokens&.fetch("reasoning_output_tokens", nil),
+      total_cache_write_tokens: tokens&.fetch("cache_write_input_tokens", nil)
     }
-    case item["type"]
-    when "agent_message"
-      step[:message] = item["text"].to_s
-    when "reasoning"
-      step[:reasoning_content] = item["text"].to_s
-    when "command_execution"
-      command_step(step, item, snapshot[:completed])
-    when "mcp_tool_call"
-      mcp_step(step, item, snapshot[:completed])
-    when "file_change"
-      heading = item["status"] ? "File changes (#{item['status']})" : "File changes"
-      step[:message] = "#{heading}:\n" + item.fetch("changes", []).map { "- #{it['kind']} `#{it['path']}`" }.join("\n")
-      step[:extra][:changes] = item["changes"]
-    when "todo_list"
-      step[:message] = item.fetch("items", []).map { "- [#{it['completed'] ? 'x' : ' '}] #{it['text']}" }.join("\n")
-    when "web_search"
-      step[:message] = "Web search: #{item['query']}"
-      step[:extra][:search] = item.except("id", "type")
-    else
-      step[:message] = JSON.pretty_generate(item)
+
+    calls = rollout.response_ids
+    targets = {}
+    children = @children.fetch(id, []).map do |child_id|
+      child, child_calls = build(child_id)
+      child_metrics = child.fetch(:final_metrics)
+      totals.each_key do |key|
+        count = child_metrics[key] || child_metrics[:extra][key]
+        totals[key] = totals[key] && count && totals[key] + count
+      end
+      calls = calls && child_calls && (calls | child_calls)
+      targets[child_id] = child_id
+      path = child.dig(:agent, :extra, "agent_path")
+      targets[path] = child_id if path
+      child
     end
-    step
+    missing = rollout.link_children(targets)
+    unless missing.empty?
+      totals.transform_values! { nil }
+      calls = nil
+    end
+    extra = totals.slice(:total_reasoning_tokens, :total_cache_write_tokens).compact
+    extra[:model_calls] = calls.size if calls
+    metrics = totals.except(:total_reasoning_tokens, :total_cache_write_tokens).compact.merge(total_steps: rollout.steps.size, extra:)
+    identity = rollout.metadata.merge(rollout.spawn || {}).slice("agent_path", "agent_nickname", "agent_role")
+    identity["adapter_version"] = @result["adapter_version"]
+    document = {
+      schema_version: "ATIF-v1.7", trajectory_id: id,
+      agent: { name: CodexAgent::NAME, version: rollout.metadata["cli_version"] || @result["version"] || "unknown",
+               model_name: root ? @result["model"] : rollout.model, extra: identity.compact }.compact,
+      steps: rollout.steps, final_metrics: metrics
+    }.compact
+    document[:subagent_trajectories] = children unless children.empty?
+    document[:extra] = { missing_subagents: missing } unless missing.empty?
+    [ document, calls ]
   end
 
-  def command_step(step, item, completed)
-    call_id = "#{step[:step_id]}:#{item['id']}"
-    step[:tool_calls] = [ { tool_call_id: call_id, function_name: "bash", arguments: { command: item["command"].to_s } } ]
-    output = item["aggregated_output"].to_s
-    return unless completed || !output.empty?
-
-    step[:observation] = { results: [ {
-      source_call_id: call_id,
-      content: JSON.generate({ output: output, returncode: item["exit_code"] }.compact),
-      extra: { exit_code: item["exit_code"], status: item["status"], completed: completed }.compact
-    } ] }
-  end
-
-  def mcp_step(step, item, completed)
-    call_id = "#{step[:step_id]}:#{item['id']}"
-    arguments = item["arguments"] || {}
-    arguments = { input: arguments } unless arguments.is_a?(Hash)
-    step[:tool_calls] = [ { tool_call_id: call_id, function_name: "#{item['server']}.#{item['tool']}",
-                           arguments: arguments } ]
-    return unless completed || item["result"] || item["error"]
-
-    output = item.slice("result", "error").compact
-    step[:observation] = { results: [ {
-      source_call_id: call_id, content: JSON.pretty_generate(output),
-      extra: { status: item["status"], completed: completed }.compact
-    } ] }
-  end
-
-  def final_metrics
-    metrics = { total_steps: @usage.steps }
-    return metrics unless @token_usage
-
-    metrics.merge(
-      total_prompt_tokens: @usage.input_tokens,
-      total_completion_tokens: @usage.output_tokens,
-      total_cached_tokens: @usage.cached_tokens,
-      total_cost_usd: @usage.cost_usd,
-      extra: { total_reasoning_tokens: @token_usage["reasoning_output_tokens"].to_i,
-               total_cache_write_tokens: @token_usage["cache_write_input_tokens"].to_i,
-               cost_source: @usage.cost_source&.to_h }.compact
-    ).compact
-  end
-
-  def stream_info
-    terminal = @events.reverse.find { %w[turn.completed turn.failed].include?(it["type"]) }
-    errors = @events.select { %w[turn.failed error].include?(it["type"]) }
-    { status: terminal&.fetch("type") || "incomplete", codex_thread_id: thread_id,
-      exit_code: @exit_code, errors: errors.empty? ? nil : errors }.compact
+  def rpc_usage
+    @result["rpc_usage"]&.transform_keys { |key| key.gsub(/[A-Z]/) { |letter| "_#{letter.downcase}" } }
   end
 end
