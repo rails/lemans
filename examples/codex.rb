@@ -167,8 +167,7 @@ class CodexAgent < Lemans::Agent
     timing = { transport:, host_elapsed_seconds: elapsed, codex_turn_seconds: terminal&.fetch("durationMs", nil)&.fdiv(1000) }.compact
     result = { thread_id: session_id, version: @version, status: terminal&.fetch("status"), timing:, usage: usage.as_json, error: }.compact
     outcome = Lemans::Result::Outcome.new(timed_out ? :agent_timeout : :completed) unless error
-    Response.new(outcome:, error:, usage:, trajectory:, raw_result: JSON.generate(result),
-                 artifacts: raw ? { "codex.jsonl" => raw } : {})
+    Response.new(outcome:, error:, usage:, trajectory:, raw_result: JSON.generate(result))
   end
 
   def rollout_usage(rollout)

@@ -120,8 +120,10 @@ class CodexAgentTest < Minitest::Test
     assert_nil result.executor_latency
     assert_equal 40, result.usage.input_tokens
     assert_equal 1, result.usage.steps
-    assert_equal JSON.generate(record), store.read_artifact(result, "codex.jsonl")
-    assert_equal 1.2, JSON.parse(store.read_artifact(result, "agent.result.json")).dig("timing", "codex_turn_seconds")
+    refute_includes store.artifacts(result), "codex.jsonl"
+    agent_result = JSON.parse(store.read_artifact(result, "agent.result.json"))
+    assert_equal 40, agent_result.dig("usage", "input_tokens")
+    assert_equal 1.2, agent_result.dig("timing", "codex_turn_seconds")
   end
 
   private
