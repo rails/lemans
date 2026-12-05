@@ -25,7 +25,7 @@ module Lemans
       @profile = profile
 
       @model = model || profile.model
-      raise ConfigError, "#{self.class} needs a model to drive" if model.to_s.empty?
+      raise ConfigError, "#{self.class} needs a model to drive" if @model.to_s.empty?
 
       @placement = profile.placement || self.class::DEFAULT_PLACEMENT
 
