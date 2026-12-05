@@ -3,7 +3,7 @@
 # Native Unikraft Cloud microVMs, with the sandbox plugin for commands and files.
 #
 #   export UNIKRAFT_API_KEY=...                 # UKC_TOKEN also works
-#   export UKC_METRO=fra                        # default: fra
+#   export UKC_METRO=was                        # default: was
 #   export UNIKRAFT_IMAGE_NAMESPACE=my-org      # Dockerfile builds only
 #   lemans -r ./examples/unikraft.rb run --backend unikraft
 #
@@ -11,10 +11,6 @@
 # Dockerfile builds use the unikraft CLI and local BuildKit to publish x86_64
 # images under <namespace>/lemans, tagged by the build context and Dockerfile.
 # Commands start in / and inherit the image environment.
-# On Hobby, set environment.resources.cpus to 1. The writable root filesystem
-# uses guest memory; this example does not provision persistent storage.
-# Set network.mode to public in environment, agent.environment and
-# verifier.environment. Hobby has no external firewall for none or allowlist.
 
 require "base64"
 require "concurrent/map"
@@ -33,7 +29,6 @@ class UnikraftEnvironment < Lemans::Environment
   def start
     return self if @instance
 
-    assert_public!(network)
     connection
     image_ref = image.built? ? build_image : image.name
     @name = "lemans-#{SecureRandom.hex(8)}"
@@ -96,10 +91,7 @@ class UnikraftEnvironment < Lemans::Environment
     path.binwrite(bytes)
   end
 
-  def switch_network_policy!(policy)
-    assert_public!(policy)
-    @network = policy
-  end
+  def switch_network_policy!(policy) = @network = policy
 
   def stop
     return unless @name
@@ -128,12 +120,6 @@ class UnikraftEnvironment < Lemans::Environment
 
       logs = nil
     end
-  end
-
-  def assert_public!(policy)
-    return if policy.public?
-
-    raise Lemans::ConfigError, "unikraft: the Hobby microVM supports only public networking (requested #{policy.mode})"
   end
 
   def build_image
@@ -175,7 +161,7 @@ class UnikraftEnvironment < Lemans::Environment
   end
 
   def connection
-    @connection ||= Faraday.new("https://api.#{ENV.fetch("UKC_METRO", "fra")}.unikraft.cloud",
+    @connection ||= Faraday.new("https://api.#{ENV.fetch("UKC_METRO", "was")}.unikraft.cloud",
                                 headers: { "Authorization" => "Bearer #{token}", "Content-Type" => "application/json" })
   end
 

@@ -10,14 +10,12 @@ class UnikraftEnvironmentTest < Minitest::Test
                                network: policy)
   end
 
-  def test_restricted_policies
-    public_net = Lemans::Config::NetworkPolicy.new
-    running = environment(public_net)
+  def test_switch_network_policy
+    running = environment(Lemans::Config::NetworkPolicy.new)
     [ Lemans::Config::NetworkPolicy.new("none"), Lemans::Config::NetworkPolicy.new("allowlist", [ "example.org" ]) ].each do |policy|
-      message = "unikraft: the Hobby microVM supports only public networking (requested #{policy.mode})"
-      assert_equal message, assert_raises(Lemans::ConfigError) { environment(policy).start }.message
-      assert_equal message, assert_raises(Lemans::ConfigError) { running.switch_network_policy!(policy) }.message
-      assert_same public_net, running.network
+      running.switch_network_policy!(policy)
+
+      assert_same policy, running.network
     end
   end
 
