@@ -4,6 +4,8 @@ module Lemans
   # What the harness asks of an agent: install yourself, then work on the
   # task. The name-to-class registry lives on the Agents module.
   class Agent
+    DEFAULT_PLACEMENT = "host"
+
     # What one run of an agent produced. Outcome and usage are the core
     # Result's parts; trajectory, the raw self-reported result, the error, and
     # extra artifacts (file name => contents) are optional — the trial persists
@@ -19,31 +21,15 @@ module Lemans
     # Whether #run can go on from the history (raw result) of an interrupted run
     def self.recoverable? = false
 
-    def self.host_placement_supported? = false
-
-    def self.executor_placement_supported? = false
-
-    def self.default_placement = host_placement_supported? ? "host" : "executor"
-
-    def with_session(_environment)
-      yield
-    end
-
-    # Use the same transport as tool calls so the trial measures their round trip.
-    def probe_executor(environment)
-      environment.exec!("true", timeout: 5)
-    end
-
     def initialize(profile:, model: nil)
       @profile = profile
 
       @model = model || profile.model
-      @placement = profile.placement || self.class.default_placement
-      supported = case placement
-      when "host" then self.class.host_placement_supported?
-      when "executor" then self.class.executor_placement_supported?
-      end
-      raise ConfigError, "#{name} does not support #{placement} placement" unless supported
+      raise ConfigError, "#{self.class} needs a model to drive" if model.to_s.empty?
+
+      @placement = profile.placement || self.class::DEFAULT_PLACEMENT
+
+      validate_profile
     end
 
     def name = self.class::NAME
@@ -54,8 +40,14 @@ module Lemans
 
     # Run the task.
     def run(task, environment, history: nil)
-      raise NotImplementedError
+      send("run_on_#{placement}", task, environment, history:)
     end
+
+    def run_on_host(task, environment, history: nil) = raise(NotImplementedError)
+
+    def run_on_executor(task, environment, history: nil) = raise(NotImplementedError)
+
+    def validate_profile = nil
 
     private
 

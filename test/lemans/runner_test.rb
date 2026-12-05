@@ -25,15 +25,13 @@ class RunnerTest < Minitest::Test
       assert_equal 1, summary.results.size
       assert_predicate summary.results.first, :scored?
 
+      previous = summary.results.first
+      previous.placement = "executor"
+      store.save(previous)
       resumed = Lemans::Runner.new(config, config.tasks, store:, resume: true)
 
       assert_predicate resumed, :resuming?
       assert_empty resumed.attempts
-
-      previous = summary.results.first
-      previous.placement = "host"
-      store.save(previous)
-      assert_equal 1, Lemans::Runner.new(config, config.tasks, store:, resume: true).attempts.size
     end
   end
 

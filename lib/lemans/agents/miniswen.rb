@@ -37,8 +37,6 @@ module Lemans
         cost_limit: :cost_ceiling_reached
       }.freeze
 
-      def self.host_placement_supported? = true
-
       def self.recoverable? = true
 
       def install(_task, environment)
@@ -52,15 +50,6 @@ module Lemans
         environment.exec("cd / && #{CLI} _#{::Miniswen::VERSION}_ --refresh-registry", timeout: INSTALL_TIMEOUT_SEC, env: RUNNER_ENV)
       end
 
-      def run(task, environment, history: nil)
-        if placement == "host"
-          run_on_host(task, environment, history:)
-        else
-          run_on_executor(task, environment, history:)
-        end
-      end
-
-      private
 
       def run_on_host(task, environment, history:)
         history &&= ::Miniswen::Agent::Result.from_h(JSON.parse(history))
@@ -96,6 +85,8 @@ module Lemans
 
         response_for(result, raw_result:)
       end
+
+      private
 
       def outer_timeout = profile.timeout + profile.exec_timeout + EXEC_SLACK_SEC
 
@@ -150,8 +141,6 @@ module Lemans
       end
 
       def agent_for(environment, workdir: nil)
-        raise ConfigError, "miniswen needs a model to drive" if model.to_s.empty?
-
         ::Miniswen::Agent.new(
           model: model.to_s,
           environment: environment,

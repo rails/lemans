@@ -6,7 +6,7 @@ class AgentsTest < Minitest::Test
   class TestAgent < Lemans::Agent
     NAME = "test-agent"
 
-    def run(_task, _environment) = Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
+    def run_on_executor(_task, _environment, history: nil) = Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
   end
 
   def teardown
@@ -17,6 +17,7 @@ class AgentsTest < Minitest::Test
   def test_register
     Lemans::Agents.register(TestAgent::NAME, TestAgent)
     config = Lemans::Config::Agent.new(TestAgent::NAME, "some/model")
+    config.placement = "executor"
 
     agent = Lemans::Agents.build(TestAgent::NAME, profile: config, model: "other/model")
 
@@ -27,7 +28,7 @@ class AgentsTest < Minitest::Test
     assert_instance_of Lemans::Agents::Oracle, Lemans::Agents.build("oracle", profile: config)
 
     config.placement = "host"
-    assert_raises(Lemans::ConfigError) { Lemans::Agents.build(TestAgent::NAME, profile: config) }
+    assert_equal "host", Lemans::Agents.build(TestAgent::NAME, profile: config).placement
   end
 
   def test_override_builtin

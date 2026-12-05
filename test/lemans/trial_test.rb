@@ -65,8 +65,8 @@ class TrialTest < Minitest::Test
       assert_in_delta 1.0, result.reward
       assert_in_delta 0.0, result.usage.cost_usd
       assert_equal "oracle", result.agent
-      assert_equal "executor", result.placement
-      refute result.as_json.key?(:executor_latency_ms)
+      assert_equal "host", result.placement
+      assert result.as_json.key?(:executor_latency_ms)
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
 
@@ -94,17 +94,19 @@ class TrialTest < Minitest::Test
     with_multistep_task do |task|
       task.config.agent.placement = "host"
       agent = Lemans::Agents.build("miniswen", profile: task.config.agent)
-      trial = Lemans::Trial.new(task, agent:, environment: sandbox)
-      observations = []
-      probe = ->(_) { observations << trial.result.phases.last.name; assert_predicate trial.result.phases.last, :finished? }
+      env = sandbox
+      trial = Lemans::Trial.new(task, agent:, environment: env)
       times = [ 0, 0.003, 1, 1.100, 2, 2.001, 3, 3.004, 4, 4.002 ]
-      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
-      trial.stub(:monotonic, -> { times.shift }) do
-        agent.stub(:probe_executor, probe) { agent.stub(:run, response) { trial.run } }
+      clock = lambda do
+        assert_equal :environment_setup, trial.result.phases.last.name
+        assert_predicate trial.result.phases.last, :finished?
+        times.shift
       end
+      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
+      trial.stub(:monotonic, clock) { agent.stub(:run, response) { trial.run } }
 
       assert_equal :completed, trial.result.status, trial.result.detail
-      assert_equal [ :environment_setup ] * 5, observations
+      assert_equal 5, env.commands.count("true")
       assert_equal 2, trial.result.steps.size
       assert_in_delta 3.0, trial.result.as_json.fetch(:executor_latency_ms)
     end
@@ -175,10 +177,17 @@ class TrialTest < Minitest::Test
   end
 
   def test_a_nop_trial_is_scored_zero_rather_than_invalid
-    result = build_trial(sandbox(reward: "0"), agent: "nop").run
+    task = load_task
+    task.config.agent.models = []
+    [ nil, "executor" ].each do |placement|
+      task.config.agent.placement = placement
+      result = Lemans::Trial.new(task, agent: "nop", environment: sandbox(reward: "0")).run
 
-    assert_in_delta 0.0, result.reward
-    assert_predicate result, :scored?
+      assert_in_delta 0.0, result.reward
+      assert_predicate result, :scored?
+      assert_equal placement || "host", result.placement
+      assert_equal result.placement == "host", result.as_json.key?(:executor_latency_ms)
+    end
   end
 
   def test_a_sandbox_that_never_started_is_an_environment_error

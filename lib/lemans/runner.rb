@@ -108,12 +108,10 @@ module Lemans
     end
 
     def completed_attempts(task, model)
-      profile = task.config.agent
       completed_runs.count do |run|
         run.task == task.name &&
           run.model == (model || config.agent.model) &&
           run.agent == task.config.agent_name &&
-          (!run.placement || run.placement == (profile.placement || Agents.lookup(run.agent).default_placement)) &&
           run.profile_digest == task.config.digest &&
           run.task_digest == task.digest &&
           run.scored?

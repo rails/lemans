@@ -40,8 +40,6 @@ class MiniswenHostTest < Minitest::Test
     env = TestEnvironment.new
     agent.install(task, env)
 
-    assert_predicate agent.class, :host_placement_supported?
-    assert_predicate agent.class, :executor_placement_supported?
     assert_instance_of Lemans::Agents::Miniswen, agent
     assert_equal "host", agent.placement
     assert_empty env.commands
