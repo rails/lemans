@@ -104,15 +104,19 @@ class CodexAgentTest < Minitest::Test
       open = lambda do |_argv, cwd:, env:|
         home = Pathname(env.fetch("CODEX_HOME"))
         assert_nil env.fetch("OPENAI_API_KEY")
+        assert_equal "host-only", env.fetch("UKC_TOKEN")
+        refute_includes home.join("environments.toml").read, "host-only"
         assert_equal auth.realpath, home.join("auth.json").realpath
         assert_equal auth.dirname.join("auth.lock"), home.join("auth.lock").readlink
         auth.sub_ext(".new").write(JSON.generate(tokens: { access_token: "new", refresh_token: "rotated" }))
         File.rename(auth.sub_ext(".new"), auth)
         assert_equal "rotated", JSON.parse(home.join("auth.json").read).dig("tokens", "refresh_token")
       end
-      agent.stub(:with_executor, ->(_environment, &block) { block.call([ "executor" ]) }) do
-        CodexAgent::RPCSession.stub(:open, open) { agent.run(nil, nil) }
+      environment = TestEnvironment.new
+      environment.define_singleton_method(:with_stdio_command) do |*command, &block|
+        block.call([ "executor", *command ], env: { "UKC_TOKEN" => "host-only" })
       end
+      CodexAgent::RPCSession.stub(:open, open) { agent.run(nil, environment) }
       assert_path_exists auth
     end
   end

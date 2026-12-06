@@ -14,7 +14,7 @@ lemans -r ./examples/unikraft.rb -r ./examples/claude-code.rb run \
 
 ## Agents
 
-- [Codex](codex.rb) uses **host** placement with Docker or Daytona. If `codex-exec-server` is missing, the adapter uses `curl`, `tar` and `gzip` in the sandbox to install the release matching the host CLI. On the host, run `codex -c 'cli_auth_credentials_store="file"' login` or point `LEMANS_CODEX_AUTH_FILE` at a writable login file. If the file is missing, Codex uses `OPENAI_API_KEY`.
+- [Codex](codex.rb) uses **host** placement powered via Codex's [exec server feature](https://github.com/openai/codex/tree/main/codex-rs/exec-server). To authenticate, run `codex -c 'cli_auth_credentials_store="file"' login` on the host or point `LEMANS_CODEX_AUTH_FILE` at a writable login file. If the file is missing, Codex uses `OPENAI_API_KEY`.
 - [Claude Code](claude-code.rb) needs `bubblewrap` and `socat` in the task image. Set `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` on the host.
 - [Antigravity](antigravity.rb) needs GNU `find`, `setpriv` and `unshare` in the task image, with unprivileged user namespaces enabled. On the host, sign in with `agy` or set `GEMINI_API_KEY`.
 

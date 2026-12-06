@@ -68,7 +68,7 @@ class CodexAgent < Lemans::Agent
       else
         File.write(File.join(home, "auth.json"), JSON.generate(OPENAI_API_KEY: @api_key), perm: 0o600)
       end
-      with_executor(environment) do |argv|
+      with_executor(environment) do |argv, env: {}|
         config = <<~TOML
           include_local = false
           default = "task"
@@ -79,7 +79,7 @@ class CodexAgent < Lemans::Agent
         TOML
         File.write(File.join(home, "environments.toml"), config, perm: 0o600)
         RPCSession.open(%w[codex app-server -c cli_auth_credentials_store="file" --listen stdio://], cwd:,
-                        env: { "CODEX_HOME" => home, "CODEX_EXEC_SERVER_URL" => nil, "OPENAI_API_KEY" => nil }) do |client|
+                        env: env.merge("CODEX_HOME" => home, "CODEX_EXEC_SERVER_URL" => nil, "OPENAI_API_KEY" => nil)) do |client|
           Timeout.timeout(remaining, Lemans::InfrastructureError, "codex: initialization timed out") do
             client.request("initialize", clientInfo: { name: "lemans", version: Lemans::VERSION },
                                          capabilities: { experimentalApi: true })
@@ -107,8 +107,10 @@ class CodexAgent < Lemans::Agent
 
   def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-  def with_executor(environment)
+  def with_executor(environment, &block)
     command = [ @executor, "--listen", "stdio" ]
+    return environment.with_stdio_command(*command, &block) if environment.respond_to?(:with_stdio_command)
+
     case environment
     when Lemans::Environments::Docker
       yield [ "docker", *environment.exec_argv(*command, interactive: true) ]
@@ -130,7 +132,7 @@ class CodexAgent < Lemans::Agent
         end
       end
     else
-      raise Lemans::ConfigError, "#{NAME}: requires Docker or Daytona"
+      raise Lemans::ConfigError, "#{NAME}: requires Docker, Daytona, or a backend with a stdio transport"
     end
   end
 

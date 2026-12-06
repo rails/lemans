@@ -100,6 +100,14 @@ class UnikraftEnvironment < Lemans::Environment
 
   def switch_network_policy!(policy) = @network = policy
 
+  def with_stdio_command(*command)
+    unless system("unikraft", "version", out: File::NULL, err: File::NULL)
+      raise Lemans::ConfigError, "unikraft: install the unikraft CLI on the host for streaming commands"
+    end
+
+    yield [ "unikraft", "instance", "exec", "-T", @instance.uuid, "--", *command ], env: cli_env.merge("UKC_METRO" => @instance.metro)
+  end
+
   def stop
     return unless @name
 
@@ -142,7 +150,6 @@ class UnikraftEnvironment < Lemans::Environment
     tag = Digest::SHA256.hexdigest("#{image.digest}/#{image.dockerfile_path.basename}")
     ref = "unikraft.io/#{namespace}/lemans:#{tag}"
     BUILD_LOCKS.compute_if_absent(ref) { Mutex.new }.synchronize do
-      cli_env = { "UKC_TOKEN" => token, "UNIKRAFT_PROFILE_ENV" => "true" }
       return ref if system(cli_env, "unikraft", "image", "get", ref, "--timeout=30s", out: File::NULL, err: File::NULL)
 
       output, status = Open3.capture2e(cli_env, "unikraft", "build", image.dockerfile_path.expand_path.to_s,
@@ -160,6 +167,8 @@ class UnikraftEnvironment < Lemans::Environment
   end
 
   def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  def cli_env = { "UKC_TOKEN" => token, "UNIKRAFT_PROFILE_ENV" => "true" }
 
   def token
     ENV["UNIKRAFT_API_KEY"] || ENV["UKC_TOKEN"] || raise(Lemans::ConfigError, "unikraft: set UNIKRAFT_API_KEY or UKC_TOKEN")
