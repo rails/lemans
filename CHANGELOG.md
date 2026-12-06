@@ -1,7 +1,6 @@
 ## [Unreleased]
 
 - Agents use host placement by default whenever they support it. The built-in `miniswen` supports recovery in both placements. Set `agent.placement: executor` to run miniswen inside the task sandbox. Results include the resolved placement and, for host runs with a successful probe, the observed executor latency.
-- Miniswen protects the trajectory and its Ruby runtime on separate filesystem mounts.
 
 ## [1.6.0] - 2026-11-03
 

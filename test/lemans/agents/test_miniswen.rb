@@ -37,11 +37,10 @@ class MiniswenAdapterTest < Minitest::Test
 
     agent.install(task, shell)
 
-    install, refresh = shell.commands
-    assert_includes install, "install -d -m 700 /run/lemans-miniswen"
-    assert_includes install, "gem install miniswen -v #{Miniswen::VERSION} --conservative --bindir /opt/lemans/miniswen/bin"
-    assert_equal "cd / && /opt/lemans/miniswen/bin/miniswen _#{Miniswen::VERSION}_ --refresh-registry", refresh
-    assert_equal [ "/opt/lemans/miniswen" ] * 2, shell.last_exec_env.values_at("GEM_HOME", "GEM_PATH")
+    assert_equal [
+      "gem install miniswen -v #{Miniswen::VERSION} --conservative --no-document",
+      "miniswen _#{Miniswen::VERSION}_ --refresh-registry"
+    ], shell.commands
   end
 
   def test_a_remote_run_is_downloaded_and_reported_through_the_shared_atif_tail
@@ -53,18 +52,14 @@ class MiniswenAdapterTest < Minitest::Test
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
-    assert_equal [ "/opt/lemans/miniswen", "/opt/lemans/miniswen", "", "" ],
-                 shell.last_exec_env.values_at("GEM_HOME", "GEM_PATH", "RUBYOPT", "RUBYLIB")
-    assert_equal "/opt/lemans/miniswen", shell.last_exec_env.fetch("MINISWEN_RUNNER_DIR")
     assert_in_delta 0.01, response.usage.cost_usd
     assert_equal :model_registry, response.usage.cost_source.name
 
     command = shell.commands.last
 
-    assert command.start_with?("cd / && /bin/rm -f /run/lemans-miniswen/result.json && /opt/lemans/miniswen/bin/miniswen")
     assert_includes command, "miniswen _#{Miniswen::VERSION}_ -q --no-refresh-registry --jail"
     assert_includes command, "-m openrouter/z-ai/glm-5.2"
-    assert_includes command, "--results-path /run/lemans-miniswen/result.json"
+    assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
     assert_includes command, "--max-steps 100"
     assert_includes command, "--max-output-tokens 0"
     assert_includes command, "--max-cost 0.1"
@@ -79,6 +74,34 @@ class MiniswenAdapterTest < Minitest::Test
     assert_equal "miniswen", trajectory.dig("agent", "name")
     # The raw remote result rides the response, for the trial to keep.
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
+  end
+
+  def test_setup_installs_once_and_each_step_returns_its_own_result
+    agent, task = build_agent
+    first = remote_result_json
+    second = JSON.parse(first).merge("submission" => "second step").to_json
+    runs = [ first, second ]
+    path = Lemans::Agents::Miniswen::RESULTS_PATH
+    shell = TestEnvironment.new(on_command: ->(files, command) { files[path] = runs.shift if command.include?("--jail") })
+
+    agent.install(task, shell)
+    responses = with_openrouter_key { 2.times.map { agent.run(task, shell) } }
+
+    assert_equal [ first, second ], responses.map(&:raw_result)
+    assert_equal 1, shell.commands.count { it.include?("gem install") }
+    assert_equal 2, shell.commands.count { it == "/bin/rm -f #{path}" }
+  end
+
+  def test_failed_result_cleanup_aborts_the_step
+    agent, task = build_agent
+    path = Lemans::Agents::Miniswen::RESULTS_PATH
+    shell = TestEnvironment.new(files: { path => remote_result_json }, refuses: %r{\A/bin/rm})
+
+    with_openrouter_key do
+      assert_raises(Lemans::InfrastructureError) { agent.run(task, shell) }
+    end
+
+    assert_equal [ "/bin/rm -f #{path}" ], shell.commands
   end
 
   def test_a_history_ships_to_the_sandbox_in_place_of_the_prompt

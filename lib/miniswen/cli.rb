@@ -2,7 +2,6 @@
 
 require "optparse"
 require "fileutils"
-require "open3"
 
 require "miniswen/version"
 require "miniswen/cli/reporter"
@@ -31,12 +30,7 @@ module Miniswen
 
     def run
       parse_args!
-      if @jail && @workdir
-        @results_path = File.expand_path(@results_path, @workdir) if @results_path
-        @atif_path = File.expand_path(@atif_path, @workdir) if @atif_path
-      elsif @workdir
-        Dir.chdir(@workdir)
-      end
+      Dir.chdir(@workdir) if @workdir
 
       # Require the core library after parsing options,
       # so env flags kick in
@@ -55,23 +49,23 @@ module Miniswen
           Environment::Docker.new(@docker_id)
         elsif @jail
           require "miniswen/jail"
-          workdir = File.realpath(@workdir || Dir.pwd)
-          validate_paths!(workdir)
-          Jail.new(workdir:, allowed_hosts: @allowed_hosts, artifact_paths:).start
+          Jail.new(allowed_hosts: @allowed_hosts).start
         else
           Local.new
         end
 
+      agent = Agent.new(model:, reporter:, environment:, **options)
+
       begin
-        agent = Agent.new(model:, reporter:, environment:, **options)
         result = agent.run(instruction, history: @history && Agent::Result.from_h(JSON.parse(@history)))
       rescue StandardError => e
-        result = agent.partial_result(error_message(e)) if agent
+        write_results(agent.partial_result(error_message(e)))
         raise
       ensure
         environment.stop
-        write_results(result) if result
       end
+
+      write_results(result)
 
       if result.success?
         reporter&.print_summary(result)
@@ -82,39 +76,6 @@ module Miniswen
     end
 
     private
-
-    def artifact_paths = [ @results_path, @atif_path, @history_path ].compact
-
-    def validate_paths!(workdir)
-      directory = File.join(workdir, "")
-      if directory.start_with?("/tmp/", "/run/", "/root/", "/dev/shm/")
-        raise InfrastructureError, "jail workdir is inside a private mount: #{workdir}"
-      end
-
-      each_path_location(artifact_paths) do |path, location|
-        raise InfrastructureError, "protected path inside jail workdir: #{path}" if location.start_with?(directory)
-      end
-
-      # The agent can edit its workdir, so keep the trajectory writer, Ruby, gems,
-      # and the tools the jail invokes read-only wherever they are installed.
-      runtime = [ File.expand_path("..", __dir__), $PROGRAM_NAME, *Gem.path, *RbConfig::CONFIG.values_at("bindir", "libdir", "rubyarchdir"),
-                  *Jail::SYSTEM_PATH.split(":") ]
-      each_path_location(runtime) do |path, location|
-        if location.start_with?(directory) || directory.start_with?(location)
-          raise InfrastructureError, "jail workdir overlaps the runner: #{path}"
-        end
-      end
-    end
-
-    def each_path_location(paths)
-      return if paths.empty?
-
-      resolved, status = Open3.capture2("/usr/bin/realpath", "--canonicalize-missing", "--zero", "--", *paths)
-      raise InfrastructureError, "cannot resolve jail paths" unless status.success?
-      paths.zip(resolved.split("\0")).each do |path, real|
-        [ File.expand_path(path), real ].uniq.each { yield path, File.join(it, "") }
-      end
-    end
 
     def write_results(result)
       if @results_path
@@ -157,8 +118,7 @@ module Miniswen
         end
 
         opts.on("--continue-from=PATH", String, "Continue the session saved by --results-path at PATH (no -p needed)") do |v|
-          @history_path = File.expand_path(v)
-          @history = File.read(@history_path)
+          @history = File.read(v)
         end
 
         opts.on("--max-steps=STEPS", Integer, "Max steps count") do |v|
