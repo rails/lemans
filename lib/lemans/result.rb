@@ -367,13 +367,12 @@ module Lemans
 
       private
 
+      # Legacy files recorded miniswen as two separate agents, depending on placement: "miniswen-installed" and "miniswen".
       def agent_and_placement_from(data)
         case (name = data[:agent])
-        when "codex" then [ name, data[:placement] || "executor" ] # Pre-placement runs used the in-sandbox CLI.
         when "miniswen-installed" then [ "miniswen", "executor" ]
-        when "miniswen-remote-exec" then [ "miniswen", "host" ]
         when "miniswen"
-          placement = data[:placement] || (Gem::Version.new(data[:lemans_version] || "0") < Gem::Version.new("1.6.1") ? "host" : "executor")
+          placement = data[:placement] || (Gem::Version.new(data[:lemans_version] || "0") <= Gem::Version.new("1.6.0") ? "host" : "executor")
           [ name, placement ]
         else [ name, data[:placement] ]
         end
