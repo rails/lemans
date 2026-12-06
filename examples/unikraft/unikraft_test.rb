@@ -21,17 +21,16 @@ class UnikraftEnvironmentTest < Minitest::Test
 
   def test_unlimited_command
     running = environment(Lemans::Config::NetworkPolicy.new)
-    logs = { "stdout" => "", "stderr" => "", "stdout_available" => 0, "stderr_available" => 0, "stdout_first" => 0, "stderr_first" => 0 }
-    request = lambda do |method, _, *args|
+    request = lambda do |method, _, body = nil|
       case method
       when :post
-        assert_equal %w[/usr/bin/timeout --kill-after=2s 0], args.first.fetch(:cmd).first(3)
-        { "uuid" => "cmd" }
-      when :get then { "exitcode" => 0, "logs" => logs }
+        assert_equal %w[/usr/bin/timeout --kill-after=2s 0], body.fetch(:cmd).first(3)
+        { uuid: "cmd" }
+      when :get then { exitcode: 0, logs: logs("") }
       end
     end
     clock = 0
-    running.stub(:request, request) do
+    running.stub(:plugin_request, request) do
       running.stub(:now, -> { clock += 30 }) do
         assert_predicate running.exec("work", timeout: 0), :success?
       end
@@ -39,38 +38,69 @@ class UnikraftEnvironmentTest < Minitest::Test
   end
 
   def test_capped_command_resumes_and_preserves_output
-    cmds = "/v1/instances/vm/plugins/sandbox/commands"
-    logs = ->(s, first) { { stdout: Base64.strict_encode64(s), stdout_first: first, stdout_available: first + s.bytesize,
-                            stderr: "", stderr_first: 0, stderr_available: 0 } }
-    ok = ->(data) { [ 200, {}, JSON.generate(status: "success", data:) ] }
-    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
-      stub.post("/v1/instances") { ok.call(instances: [ { uuid: "vm" } ]) }
-      stub.get(cmds) { ok.call(commands: []) }
-      stub.post(cmds) { ok.call(uuid: "cmd", capped: true, logs: logs.call("one", 0)) }
-      stub.post("#{cmds}/cmd/logs/release") do |req|
-        assert_equal({ "stdout" => 3, "stderr" => 0 }, JSON.parse(req.body))
-        ok.call(nil)
-      end
-      stub.get("#{cmds}/cmd") { ok.call(exitcode: 23) }
-      stub.get("#{cmds}/cmd/logs") do |req|
-        assert_equal 3, JSON.parse(req.body).dig("stdout", "offset")
-        ok.call(logs.call("two", 3))
-      end
-      stub.delete("#{cmds}/cmd") { ok.call(nil) }
-      stub.delete("/v1/instances") do |req|
-        assert_equal [ { "uuid" => "vm" } ], JSON.parse(req.body)
-        [ 200, {}, JSON.generate(status: "error", data: { instances: [ { error: 8 } ] }) ]
-      end
+    platform = Minitest::Mock.new(Object.new)
+    plugin = Minitest::Mock.new
+    platform.expect(:request, { status: "success", data: { instances: [ { uuid: "vm" } ] } }) do |method:, path:, body:, **|
+      method == "POST" && path == "/v1/instances" && body[:image] == "official/debian:13" && body[:plugins].first.dig(:config, :inherit_env)
     end
-    backend = environment(Lemans::Config::NetworkPolicy.new)
-    backend.stub(:connection, Faraday.new { |f| f.adapter :test, stubs }) do
+    platform.expect(:request, { status: "error", data: { instances: [ { error: 8 } ] } }) do |method:, path:, body:, **|
+      method == "DELETE" && path == "/v1/instances" && body == [ { uuid: "vm" } ]
+    end
+    success = { status: "success" }
+    plugin.expect(:request, success, method: :get, path: "/commands", body: nil, timeout: Numeric)
+    plugin.expect(:request, success.merge(data: { uuid: "cmd", capped: true, logs: logs("one", available: 5) })) do |method:, path:, **|
+      method == :post && path == "/commands"
+    end
+    plugin.expect(:bytes, "12".b, method: :get, path: "/commands/cmd/logs/raw/stdout", headers: { "Range" => "bytes=3-4" })
+    plugin.expect(:request, success, method: :post, path: "/commands/cmd/logs/release", body: { stdout: 5, stderr: 0 })
+    plugin.expect(:request, success.merge(data: { exitcode: 23 }), method: :get, path: "/commands/cmd", body: nil)
+    plugin.expect(:request, success.merge(data: logs("two", first: 5)), method: :get, path: "/commands/cmd/logs", body: nil)
+    plugin.expect(:request, success, method: :delete, path: "/commands/cmd", body: nil)
+
+    with_sdk(platform, plugin) do |backend|
       backend.start
       result = backend.exec("work")
 
       assert_equal 23, result.exit_code
-      assert_equal "onetwo", result.output
+      assert_equal "one12two", result.output
       assert_silent { 2.times { backend.stop } }
     end
-    stubs.verify_stubbed_calls
+    platform.verify
+    plugin.verify
+  end
+
+  def test_failed_create_cleans_up_by_name
+    platform = Minitest::Mock.new(Object.new)
+    name = nil
+    platform.expect(:request, nil) do |method:, body:, **|
+      assert_equal "POST", method
+      name = body.fetch(:name)
+      raise Unikraft::Cloud::Error.new("connection lost", kind: :network)
+    end
+    platform.expect(:request, { status: "success", data: { instances: [ { uuid: "vm" } ] } }) do |method:, body:, **|
+      method == "DELETE" && body == [ { name: name } ]
+    end
+
+    with_sdk(platform) do |backend|
+      error = assert_raises(Lemans::InfrastructureError) { backend.start }
+
+      assert_includes error.message, "connection lost"
+      assert_silent { backend.stop }
+    end
+    platform.verify
+  end
+
+  private
+
+  def with_sdk(platform, plugin = nil)
+    transport = ->(base_url:, **) { base_url == "https://api.was.unikraft.cloud/v1/instances/vm/plugins/sandbox" ? plugin : platform }
+    client = Unikraft::Cloud.new(token: "test", metro: "was", transport:)
+    backend = environment(Lemans::Config::NetworkPolicy.new)
+    backend.stub(:token, "test") { Unikraft::Cloud.stub(:new, client) { yield backend } }
+  end
+
+  def logs(text, first: 0, available: first + text.bytesize)
+    { stdout: Base64.strict_encode64(text), stdout_first: first, stdout_available: available,
+      stderr: "", stderr_first: 0, stderr_available: 0 }
   end
 end

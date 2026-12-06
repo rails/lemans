@@ -21,3 +21,4 @@ gem "rubocop", "~> 1.89"
 gem "rubocop-rails-omakase", require: false
 
 gem "ruby_llm-test", "~> 0.3.0"
+gem "unikraft-cloud", "~> 0.1.0", require: false

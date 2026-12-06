@@ -9,7 +9,7 @@ lemans -r ./examples/unikraft.rb -r ./examples/claude-code.rb run \
 
 ## Backends
 
-- [Unikraft Cloud](unikraft.rb) runs Linux microVMs. Set `UNIKRAFT_API_KEY` or `UKC_TOKEN`.
+- [Unikraft Cloud](unikraft.rb) runs Linux microVMs with the [Unikraft Cloud Ruby SDK](https://github.com/unikraft-cloud/ruby-sdk). Include `unikraft-cloud` in your bundle and set `UNIKRAFT_API_KEY` or `UKC_TOKEN`. Dockerfile builds also need the `unikraft` CLI and local BuildKit.
 - [Apple Container](apple-container.rb) runs Linux VMs on macOS.
 
 ## Agents

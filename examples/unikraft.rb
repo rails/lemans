@@ -15,11 +15,10 @@
 require "base64"
 require "concurrent/map"
 require "digest"
-require "faraday"
-require "json"
 require "open3"
 require "securerandom"
 require "shellwords"
+require "unikraft/cloud"
 
 class UnikraftEnvironment < Lemans::Environment
   NAME = "unikraft"
@@ -29,43 +28,49 @@ class UnikraftEnvironment < Lemans::Environment
   def start
     return self if @instance
 
-    connection
     image_ref = image.built? ? build_image : image.name
+    @client = Unikraft::Cloud.new(token:, metro: ENV.fetch("UKC_METRO", "was"))
     @name = "lemans-#{SecureRandom.hex(8)}"
-    params = { name: @name, image: image_ref, memory_mb: resources.memory, vcpus: resources.cpus,
-               args: [ "/bin/sleep", (ttl || 3600).ceil.to_s ], autostart: true, features: [ "delete-on-stop" ],
-               annotations: labels, env:,
-               plugins: [ { name: "sandbox", image: "plugins/sandbox:latest", config: { inherit_env: true } } ] }
-    @instance = request(:post, "/instances", params).fetch("instances").first.fetch("uuid")
-    await_plugin
+    @instance = @client.instances.create(
+      name: @name, image: image_ref, memory_mb: resources.memory, vcpus: resources.cpus,
+      args: [ "/bin/sleep", (ttl || 3600).ceil.to_s ], autostart: true, features: [ "delete-on-stop" ],
+      annotations: labels, env:,
+      plugins: [ { name: "sandbox", image: "plugins/sandbox:latest", config: { inherit_env: true } } ]
+    )
+    @plugin = @client.session.transport("#{@instance.location.base_url}/v1/instances/#{@instance.uuid}/plugins/sandbox")
+    Unikraft::Cloud::Core::Ready.wait_until_ready(timeout: build_timeout || 60, what: "sandbox #{@name}") do |remaining|
+      plugin_request(:get, "/commands", timeout: remaining)
+    end
     self
-  rescue Lemans::InfrastructureError
+  rescue Unikraft::Cloud::Error => e
     stop
-    raise
+    raise Lemans::InfrastructureError, "unikraft: could not start instance: #{e.message}"
   end
 
   def exec(command, timeout: nil, env: {})
     timeout ||= DEFAULT_TIMEOUT
     started = now
     args = [ "/usr/bin/timeout", "--kill-after=2s", timeout.to_s, "/bin/bash", "-c", "exec 2>&1\n#{command}" ]
-    info = request(:post, plugin("/commands"), { cmd: args, env: self.env.merge(env), req_timeout_s: 1 })
-    path = plugin("/commands/#{info.fetch("uuid")}")
-    streams = { "stdout" => "".b, "stderr" => "".b }
+    info = plugin_request(:post, "/commands", { cmd: args, env: self.env.merge(env), req_timeout_s: 1, logs_limit: CHUNK_SIZE })
+    path = "/commands/#{info.fetch(:uuid)}"
+    streams = { stdout: "".b, stderr: "".b }
     loop do
-      if info["exitcode"] || info["capped"]
-        read_output(path, streams, info["logs"])
-        break if info["exitcode"]
+      if info[:exitcode] || info[:capped]
+        read_output(path, streams, info[:logs] || plugin_request(:get, "#{path}/logs"))
+        break if info[:exitcode]
 
-        request(:post, "#{path}/logs/release", streams.transform_values(&:bytesize))
+        plugin_request(:post, "#{path}/logs/release", streams.transform_values(&:bytesize))
       end
       raise Lemans::InfrastructureError, "unikraft: command did not stop after #{timeout}s" if timeout.positive? && now > started + timeout + 15
 
       sleep 0.5
-      info = request(:get, path)
+      info = plugin_request(:get, path)
     end
     output = streams.values.join.force_encoding(Encoding::UTF_8).scrub
-    request(:delete, path)
-    ExecResult.new(command:, exit_code: info.fetch("exitcode"), output:, duration: (now - started).round(3))
+    plugin_request(:delete, path)
+    ExecResult.new(command:, exit_code: info.fetch(:exitcode), output:, duration: (now - started).round(3))
+  rescue Unikraft::Cloud::Error => e
+    raise Lemans::InfrastructureError, "unikraft: exec failed: #{e.message}"
   end
 
   def upload(local_path, remote_path)
@@ -73,22 +78,24 @@ class UnikraftEnvironment < Lemans::Environment
     staging = File.join(File.dirname(target), ".lemans-#{SecureRandom.hex(8)}")
     File.open(local_path, "rb") do |file|
       data = Base64.strict_encode64(file.read(CHUNK_SIZE).to_s)
-      request(:post, plugin("/fs/upload"), { path: staging, filename: File.basename(staging), parents: true, encoding: "base64", data: })
+      plugin_request(:post, "/fs/upload", { path: staging, filename: File.basename(staging), parents: true, encoding: "base64", data: })
       while (chunk = file.read(CHUNK_SIZE))
-        request(:post, plugin("/fs/write"), { path: staging, append: true, encoding: "base64", data: Base64.strict_encode64(chunk) })
+        plugin_request(:post, "/fs/write", { path: staging, append: true, encoding: "base64", data: Base64.strict_encode64(chunk) })
       end
       exec!(Shellwords.join([ "/bin/mv", "-fT", "--", staging, target ]), env: { "BASH_ENV" => "/dev/null" })
     end
-  rescue Lemans::InfrastructureError
+  rescue Unikraft::Cloud::Error, Lemans::InfrastructureError => e
     exec("/bin/rm -f -- #{Shellwords.escape(staging)}", env: { "BASH_ENV" => "/dev/null" })
-    raise
+    raise Lemans::InfrastructureError, "unikraft: could not upload #{target}: #{e.message}"
   end
 
   def download(remote_path, local_path)
-    bytes = request(:post, plugin("/fs/read_raw"), { path: remote_path.to_s }, raw: true)
+    bytes = @plugin.bytes(method: :post, path: "/fs/read_raw", body: { path: remote_path.to_s })
     path = Pathname(local_path)
     path.dirname.mkpath
     path.binwrite(bytes)
+  rescue Unikraft::Cloud::Error => e
+    raise Lemans::InfrastructureError, "unikraft: could not download #{remote_path}: #{e.message}"
   end
 
   def switch_network_policy!(policy) = @network = policy
@@ -96,29 +103,37 @@ class UnikraftEnvironment < Lemans::Environment
   def stop
     return unless @name
 
-    target = @instance ? { uuid: @instance } : { name: @name }
-    request(:delete, "/instances", [ target ], missing_ok: true)
-    @instance = @name = nil
-  rescue Lemans::InfrastructureError => e
-    warn "lemans: could not delete Unikraft instance #{@name}: #{e.message}"
+    begin
+      (@instance || @client.instances.get(name: @name)).delete
+    rescue Unikraft::Cloud::Error => e
+      # Bulk deletion reports an already expired VM as error 8 inside HTTP 200.
+      unless e.status == 404 || (e.body.is_a?(Unikraft::Cloud::Model) && e.body.to_h.dig(:data, :instances, 0, :error) == 8)
+        warn "lemans: could not delete Unikraft instance #{@name}: #{e.message}"
+        return
+      end
+    end
+    @plugin = @instance = @name = nil
+  ensure
+    @client&.close
   end
 
   private
 
   def read_output(path, streams, logs)
-    loop do
-      ranges = streams.transform_values { |bytes| { offset: bytes.bytesize, limit: CHUNK_SIZE } }
-      logs ||= request(:get, "#{path}/logs", ranges)
-      streams.each do |name, bytes|
-        chunk = Base64.strict_decode64(logs.fetch(name))
-        if logs.fetch("#{name}_first") > bytes.bytesize || (chunk.empty? && logs.fetch("#{name}_available") > bytes.bytesize)
-          raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete"
-        end
+    streams.each do |name, bytes|
+      first = logs.fetch(:"#{name}_first")
+      available = logs.fetch(:"#{name}_available")
+      raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete" if first > bytes.bytesize
+
+      chunk = Base64.strict_decode64(logs.fetch(name))
+      bytes << chunk.byteslice(bytes.bytesize - first..).to_s
+      while bytes.bytesize < available
+        last = [ bytes.bytesize + CHUNK_SIZE, available ].min - 1
+        chunk = @plugin.bytes(method: :get, path: "#{path}/logs/raw/#{name}", headers: { "Range" => "bytes=#{bytes.bytesize}-#{last}" })
+        raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete" if chunk.empty?
+
         bytes << chunk
       end
-      return if streams.all? { |name, bytes| bytes.bytesize >= logs.fetch("#{name}_available") }
-
-      logs = nil
     end
   end
 
@@ -140,49 +155,14 @@ class UnikraftEnvironment < Lemans::Environment
     raise Lemans::ConfigError, "unikraft: install the unikraft CLI for Dockerfile builds"
   end
 
-  def await_plugin
-    deadline = now + (build_timeout || 60)
-    begin
-      request(:get, plugin("/commands"))
-    rescue Lemans::InfrastructureError => e
-      raise unless e.message.match?(/HTTP (?:502|503|504)/) && now < deadline
-
-      sleep 0.5
-      retry
-    end
+  def plugin_request(method, path, body = nil, **options)
+    Unikraft::Cloud::Core::Response.unwrap(@plugin.request(method:, path:, body:, **options))
   end
-
-  def plugin(path) = "/instances/#{@instance}/plugins/sandbox#{path}"
 
   def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   def token
     ENV["UNIKRAFT_API_KEY"] || ENV["UKC_TOKEN"] || raise(Lemans::ConfigError, "unikraft: set UNIKRAFT_API_KEY or UKC_TOKEN")
-  end
-
-  def connection
-    @connection ||= Faraday.new("https://api.#{ENV.fetch("UKC_METRO", "was")}.unikraft.cloud",
-                                headers: { "Authorization" => "Bearer #{token}", "Content-Type" => "application/json" })
-  end
-
-  def request(method, path, body = nil, raw: false, missing_ok: false)
-    response = connection.run_request(method, "/v1#{path}", body && JSON.generate(body), nil)
-    return if missing_ok && response.status == 404
-    return response.body.b if raw && response.success?
-
-    payload = JSON.parse(response.body)
-    return payload["data"] if response.success? && payload["status"] == "success"
-
-    instance_error = payload.dig("data", "instances", 0)
-    # Bulk deletion reports an already expired VM as error 8 inside HTTP 200.
-    return if missing_ok && instance_error&.fetch("error", nil) == 8
-
-    message = instance_error&.fetch("message", nil) || payload["message"]
-    raise Lemans::InfrastructureError, "unikraft: #{method.upcase} #{path} HTTP #{response.status}: #{message}"
-  rescue JSON::ParserError
-    raise Lemans::InfrastructureError, "unikraft: #{method.upcase} #{path} HTTP #{response.status} returned invalid JSON"
-  rescue Faraday::Error => e
-    raise Lemans::InfrastructureError, "unikraft: #{method.upcase} #{path} failed: #{e.message}"
   end
 end
 
