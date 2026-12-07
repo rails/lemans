@@ -295,6 +295,21 @@ class CLIReportTest < Minitest::Test
     end
   end
 
+  def test_summary_with_missing_prices
+    Dir.mktmpdir do |dir|
+      store = Lemans::Stores::FS.new(dir)
+      store_result(store, trial: "a__1", task: "a", cost: nil)
+      assert_nil Lemans::CLI::Report.load(store).summary[:cost_usd]
+
+      store_result(store, trial: "b__1", task: "b", cost: 0.25)
+      store_result(store, trial: "c__1", task: "c", cost: 0.50)
+      report = Lemans::CLI::Report.load(store, skip_invalid: true)
+
+      assert_in_delta 0.75, report.summary[:cost_usd]
+      assert_equal [ "3 trials: 3 scored, 0 invalid, 3 solved (100%) · $0.7500" ], report.summary_lines
+    end
+  end
+
   def test_a_store_holding_only_unreadable_results_is_not_empty
     Dir.mktmpdir do |runs_dir|
       store = Lemans::Stores::FS.new(runs_dir)
@@ -305,7 +320,7 @@ class CLIReportTest < Minitest::Test
       report = Lemans::CLI::Report.load(store)
 
       refute_predicate report, :empty?
-      assert_equal [ "0 trials: 0 scored, 0 invalid, 0 solved · $0.0000 · 1 unreadable result(s) skipped" ],
+      assert_equal [ "0 trials: 0 scored, 0 invalid, 0 solved · cost unknown · 1 unreadable result(s) skipped" ],
                    report.summary_lines
     end
   end

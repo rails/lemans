@@ -185,8 +185,9 @@ module Lemans
         self
       end
 
-      def summary
-        self.class.tally(rows).merge(cost_usd: rows.sum { it[:cost_usd].to_f })
+      def summary(group = rows)
+        costs = group.filter_map { it[:cost_usd] }
+        self.class.tally(group).merge(cost_usd: (costs.sum unless costs.empty?))
       end
 
       def fractional? = rows.any? { it[:credit] && it[:credit] != it[:reward] }
@@ -291,10 +292,11 @@ module Lemans
 
       # The rank divides solved by scored, not total: invalid trials measured nothing.
       def stats(group)
-        totals = self.class.tally(group).merge(cost_usd: group.sum { it[:cost_usd].to_f })
+        totals = summary(group)
+        cost = totals[:cost_usd] ? format("$%.4f", totals[:cost_usd]) : "cost unknown"
         rank = totals[:scored].positive? ? " (#{(100.0 * totals[:solved] / totals[:scored]).round}%)" : ""
         "#{totals[:total]} trials: #{totals[:scored]} scored, #{totals[:invalid]} invalid, " \
-          "#{totals[:solved]} solved#{rank}#{mean_credit(group)} · $#{format("%.4f", totals[:cost_usd])}" \
+          "#{totals[:solved]} solved#{rank}#{mean_credit(group)} · #{cost}" \
           "#{pass_at_k(group)}"
       end
 
