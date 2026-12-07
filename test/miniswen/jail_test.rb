@@ -5,17 +5,17 @@ require "miniswen/jail"
 
 class MiniswenJailTest < Minitest::Test
   def setup
-    @key = ENV.fetch("OPENROUTER_API_KEY", nil)
+    @key = ENV.fetch("MINISWEN_TEST_API_KEY", nil)
 
     skip "needs root" unless Process.uid.zero?
 
-    ENV["OPENROUTER_API_KEY"] = "sk"
+    ENV["MINISWEN_TEST_API_KEY"] = "sk"
     @workdir = Dir.mktmpdir("miniswen-jail", "/var/tmp")
     @jail = Miniswen::Jail.new(workdir: @workdir).start
   end
 
   def teardown
-    ENV["OPENROUTER_API_KEY"] = @key
+    ENV["MINISWEN_TEST_API_KEY"] = @key
     @jail&.stop
     FileUtils.remove_entry(@workdir) if @workdir
   end
@@ -23,8 +23,9 @@ class MiniswenJailTest < Minitest::Test
   def test_commands_do_not_get_the_harness_environment
     holder = @jail.instance_variable_get(:@holder).pid
 
-    assert_equal "0\n", @jail.exec("env | grep -c OPENROUTER").output
-    refute_includes File.read("/proc/#{holder}/environ"), "OPENROUTER"
+    assert_equal 1, @jail.exec("printenv MINISWEN_TEST_API_KEY > /dev/null").exit_code
+    holder_variables = File.binread("/proc/#{holder}/environ").split("\0").map { it.partition("=").first }
+    refute_includes holder_variables, "MINISWEN_TEST_API_KEY"
   end
 
   def test_commands_get_the_containers_path_not_the_harness_processes
@@ -41,6 +42,17 @@ class MiniswenJailTest < Minitest::Test
   def test_commands_have_no_network_but_loopback
     assert_equal "blocked\n", @jail.exec("(curl -sS -m 3 https://1.1.1.1 >/dev/null 2>&1 && echo open) || echo blocked").output
     assert_equal "loopback\n", @jail.exec("ruby -rsocket -e 's = TCPServer.new(\"127.0.0.1\", 0); TCPSocket.new(\"127.0.0.1\", s.addr[1]); puts :loopback'").output
+  end
+
+  def test_public_network_shares_the_executor_network
+    require "socket"
+    jail = Miniswen::Jail.new(workdir: @workdir, public_network: true).start
+    TCPServer.open("127.0.0.1", 0) do |socket|
+      result = jail.exec("ruby -rsocket -e 'TCPSocket.open(\"127.0.0.1\", #{socket.addr[1]}, &:close)'")
+      assert_equal 0, result.exit_code, result.output
+    end
+  ensure
+    jail&.stop
   end
 
   def test_a_jail_with_a_proxy_reaches_it_on_loopback_and_nothing_else
