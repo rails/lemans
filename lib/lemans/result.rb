@@ -291,7 +291,10 @@ module Lemans
       self
     end
 
-    private def aggregate_usage = steps.filter_map(&:usage).reduce(:+)
+    private def aggregate_usage
+      usages = steps.map(&:usage)
+      usages.reduce(:+) if usages.all?
+    end
 
     def as_json(**)
       {

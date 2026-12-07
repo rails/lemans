@@ -95,6 +95,17 @@ class ResultTest < Minitest::Test
     assert_in_delta 0.2, result.usage.cost_usd
   end
 
+  def test_missing_session_usage_stays_unknown
+    result = build_result
+    [ Lemans::Result::Usage.zero, nil, Lemans::Result::Usage.zero ].each do |usage|
+      result.step_completed!(:completed, usage)
+    end
+    stored = Lemans::Result.from_json(JSON.parse(JSON.generate(result.as_json), symbolize_names: true))
+
+    assert_nil stored.usage
+    assert_equal [ 0, nil, 0 ], stored.steps.map { it.usage&.steps }
+  end
+
   def test_json_round_trip
     result = build_result
     result.phase_started(:agent)
