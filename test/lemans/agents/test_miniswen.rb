@@ -8,155 +8,159 @@ class MiniswenAdapterTest < Minitest::Test
   include BenchFixture
   include Miniswen::Testing
 
-  def build_agent(config = load_config)
-    config.agent.placement = "executor"
-    [ Lemans::Agents.build("miniswen", profile: config.agent), load_task(config) ]
+  def build_agent(*answers, model: "test", **overrides)
+    config = load_config
+    agent = Lemans::Agents.build("miniswen", profile: config.agent, model: model)
+    stub_llm(*answers, **overrides)
+    [ agent, load_task(config) ]
   end
 
-  # The fixture model resolves through openrouter; pinning its key keeps the
-  # tests independent of whatever the developer's shell exports.
-  def with_openrouter_key(value = "test-key")
-    original = RubyLLM.config.openrouter_api_key
-    RubyLLM.configure { it.openrouter_api_key = value }
-    yield
-  ensure
-    RubyLLM.configure { it.openrouter_api_key = original }
+  def run_agent(agent, task)
+    response = agent.run(task, FakeEnv.new)
+    trajectory = response.trajectory
+    trajectory.session_id = "test-session"
+    [ response, JSON.parse(JSON.generate(trajectory.to_atif)) ]
   end
 
-  # A genuine remote payload: what the sandboxed CLI would leave behind
-  # after a scripted run.
-  def remote_result_json
-    stub_llm(SUBMIT)
-    loop_agent = Miniswen::Agent.new(model: "test", environment: FakeEnv.new)
-    JSON.generate(loop_agent.run("task").to_h)
+  class TransportFailingMiniswen < Lemans::Agents::Miniswen
+    private
+
+    def agent_for(environment, **)
+      super.tap do |agent|
+        agent.define_singleton_method(:complete) do |_messages|
+          raise ::Miniswen::InfrastructureError,
+                "miniswen: the model call failed: Faraday::SSLError: SSL_connect returned=1 errno=107"
+        end
+      end
+    end
   end
 
-  def test_install_puts_the_pinned_gem_and_refreshes_the_registry_while_the_network_is_open
-    agent, task = build_agent
-    shell = TestEnvironment.new
+  def test_a_model_call_failure_returns_the_trajectory_as_evidence
+    config = load_config
+    agent = TransportFailingMiniswen.new(profile: config.agent, model: "test")
+    task = load_task(config)
 
-    agent.install(task, shell)
+    response = agent.run(task, FakeEnv.new)
 
-    assert_equal [
-      "gem install miniswen -v #{Miniswen::VERSION} --conservative --no-document",
-      "miniswen _#{Miniswen::VERSION}_ --refresh-registry"
-    ], shell.commands
-  end
-
-  def test_a_remote_run_is_downloaded_and_reported_through_the_shared_atif_tail
-    agent, task = build_agent
-    shell = TestEnvironment.new(files: { Lemans::Agents::Miniswen::RESULTS_PATH => remote_result_json })
-
-    agent.profile.cost_limit = 0.1
-    response = with_openrouter_key { agent.run(task, shell) }
-
-    assert_predicate response.outcome, :completed?
-    assert_predicate response.outcome, :scored?
-    assert_in_delta 0.01, response.usage.cost_usd
-    assert_equal :model_registry, response.usage.cost_source.name
-
-    command = shell.commands.last
-
-    assert_includes command, "miniswen _#{Miniswen::VERSION}_ -q --no-refresh-registry --jail"
-    assert_includes command, "-m openrouter/z-ai/glm-5.2"
-    assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
-    assert_includes command, "--max-steps 100"
-    assert_includes command, "--max-output-tokens 0"
-    assert_includes command, "--max-cost 0.1"
-    assert_includes command, "--workdir "
-    assert_includes command, "--allow-hosts openrouter.ai"
-
+    assert_predicate response, :error?
+    assert_includes response.error, "SSL_connect"
     response.trajectory.session_id = "test-session"
     trajectory = JSON.parse(JSON.generate(response.trajectory.to_atif))
 
-    assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
+    assert_equal "error", trajectory.dig("extra", "status")
+    assert_includes trajectory.dig("extra", "error"), "SSL_connect"
+    assert_equal "system", trajectory["steps"].first["source"]
+  end
+
+  def test_the_raw_result_is_the_history_a_recovery_continues_from
+    agent, task = build_agent("ls /app")
+    profile = agent.profile.dup
+    profile.step_limit = 1
+    agent = Lemans::Agents.build("miniswen", profile:, model: "test")
+    first, = run_agent(agent, task)
+
+    assert_equal "step_limit", JSON.parse(first.raw_result)["status"]
+
+    stub_llm(SUBMIT)
+    profile.step_limit = 5
+    resumed = Lemans::Agents.build("miniswen", profile:, model: "test").run(task, FakeEnv.new, history: first.raw_result)
+
+    assert_predicate resumed.outcome, :completed?
+    assert_equal 2, resumed.usage.steps
+    assert_equal JSON.parse(first.raw_result)["messages"], JSON.parse(resumed.raw_result)["messages"].first(4)
+  end
+
+  def test_a_submission_is_a_completed_scored_trial_with_priced_usage
+    agent, task = build_agent({ cmd: "echo hello > /app/hello.txt", content: "I made the file." }, SUBMIT)
+    response, trajectory = run_agent(agent, task)
+
+    assert_predicate response.outcome, :completed?
+    assert_predicate response.outcome, :scored?
+    assert_in_delta 0.02, response.usage.cost_usd
+    assert_equal 2, response.usage.steps
+    assert_equal :model_registry, response.usage.cost_source.name
+
+    assert_equal "ATIF-v1.7", trajectory["schema_version"]
     assert_equal "submitted", trajectory.dig("extra", "status")
+    # The task's real instruction reached the model.
+    assert(trajectory["steps"].any? { it["message"].include?("hello.txt") })
+  end
+
+  def test_the_trajectory_is_native_atif_with_linked_calls_and_metrics
+    agent, task = build_agent({ cmd: "date", content: "Checking the date." }, SUBMIT)
+    _response, trajectory = run_agent(agent, task)
+
+    assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
+
+    agent_step = trajectory["steps"].find { it["source"] == "agent" }
+    call_id = agent_step.dig("tool_calls", 0, "tool_call_id")
+
+    assert_equal "bash", agent_step.dig("tool_calls", 0, "function_name")
+    assert_equal "date", agent_step.dig("tool_calls", 0, "arguments", "command")
+    assert_equal 100, agent_step.dig("metrics", "prompt_tokens")
+
+    observation_step = trajectory["steps"].find { it["observation"] }
+
+    assert_equal call_id, observation_step.dig("observation", "results", 0, "source_call_id")
+    assert_equal 200, trajectory.dig("final_metrics", "total_prompt_tokens")
     assert_equal "miniswen", trajectory.dig("agent", "name")
-    # The raw remote result rides the response, for the trial to keep.
-    assert_equal "submitted", JSON.parse(response.raw_result)["status"]
   end
 
-  def test_setup_installs_once_and_each_step_returns_its_own_result
-    agent, task = build_agent
-    first = remote_result_json
-    second = JSON.parse(first).merge("submission" => "second step").to_json
-    runs = [ first, second ]
-    path = Lemans::Agents::Miniswen::RESULTS_PATH
-    shell = TestEnvironment.new(on_command: ->(files, command) { files[path] = runs.shift if command.include?("--jail") })
+  def test_thinking_travels_into_the_trajectory
+    agent, task = build_agent({ cmd: "date", content: "Checking." }, SUBMIT, thinking: "the task wants a date")
+    _response, trajectory = run_agent(agent, task)
 
-    agent.install(task, shell)
-    responses = with_openrouter_key { 2.times.map { agent.run(task, shell) } }
+    assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
 
-    assert_equal [ first, second ], responses.map(&:raw_result)
-    assert_equal 1, shell.commands.count { it.include?("gem install") }
-    assert_equal 2, shell.commands.count { it == "/bin/rm -f #{path}" }
+    agent_step = trajectory["steps"].find { it["source"] == "agent" }
+
+    assert_equal "the task wants a date", agent_step["reasoning_content"]
+    assert_equal 1, agent_step["llm_call_count"]
+    assert_equal 40, agent_step.dig("metrics", "extra", "completion_tokens_details", "reasoning_tokens")
+    assert_equal 80, trajectory.dig("final_metrics", "extra", "total_reasoning_tokens")
   end
 
-  def test_failed_result_cleanup_aborts_the_step
-    agent, task = build_agent
-    path = Lemans::Agents::Miniswen::RESULTS_PATH
-    shell = TestEnvironment.new(files: { path => remote_result_json }, refuses: %r{\A/bin/rm})
+  def test_a_model_that_cannot_format_is_still_scored
+    agent, task = build_agent({ content: "no call" }, { content: "still none" }, { content: "never" })
+    response, trajectory = run_agent(agent, task)
 
-    with_openrouter_key do
-      assert_raises(Lemans::InfrastructureError) { agent.run(task, shell) }
-    end
-
-    assert_equal [ "/bin/rm -f #{path}" ], shell.commands
+    assert_predicate response.outcome, :completed?
+    assert_equal "3 consecutive responses without a valid bash tool call", response.outcome.detail
+    assert_equal "format_error", trajectory.dig("extra", "status")
+    assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
   end
 
-  def test_a_history_ships_to_the_sandbox_in_place_of_the_prompt
-    agent, task = build_agent
-    shell = TestEnvironment.new(files: { Lemans::Agents::Miniswen::RESULTS_PATH => remote_result_json })
+  def test_content_filter
+    agent, task = build_agent(*Array.new(3) { { content: "stopped", finish_reason: "content_filter" } })
+    response, = run_agent(agent, task)
 
-    with_openrouter_key { agent.run(task, shell, history: remote_result_json) }
-
-    assert_includes shell.commands.last, "--jail"
-    assert_equal Lemans::Agents::Miniswen::HISTORY_PATH, shell.uploads.last.last
-    assert_includes shell.commands.last, "--continue-from #{Lemans::Agents::Miniswen::HISTORY_PATH}"
-    refute_includes shell.commands.last, " -p "
+    assert_predicate response.outcome, :completed?
+    assert_equal "the provider stopped the model with content_filter: " \
+                 "3 consecutive turns ended with no valid tool call", response.outcome.detail
   end
 
-  def test_jailed_commands_get_no_network_outside_an_allowlist
+  def test_workdir
+    agent, task = build_agent({ cmd: "ls" }, SUBMIT)
+    environment = FakeEnv.new
+    agent.run(task, environment)
+
+    assert_equal [ "cd /app; uname -srvm", "cd /app; ls", "cd /app; #{SUBMIT[:cmd]}" ], environment.commands
+  end
+
+  def test_tokens_billed_at_an_unknown_rate_are_refused_not_free
+    agent, task = build_agent(SUBMIT, model: "test-unpriced")
+
+    assert_raises(Miniswen::AccountingError) { run_agent(agent, task) }
+  end
+
+  def test_the_profile_config_reaches_the_loop_mini_style
     config = load_config
-    config.agent.environment.network = Lemans::Config::NetworkPolicy.new("none")
-    agent, task = build_agent(config)
-    shell = TestEnvironment.new(files: { Lemans::Agents::Miniswen::RESULTS_PATH => remote_result_json })
+    agent = Lemans::Agents.build("miniswen", profile: config.agent)
+    loop_config = agent.send(:agent_for, FakeEnv.new)
 
-    with_openrouter_key { agent.run(task, shell) }
-
-    assert_includes shell.commands.last, "--jail"
-    refute_includes shell.commands.last, "--allow-hosts"
-  end
-
-  def test_the_outer_exec_outlasts_a_command_started_at_the_deadline
-    agent, task = build_agent
-    shell = TestEnvironment.new(files: { Lemans::Agents::Miniswen::RESULTS_PATH => remote_result_json })
-
-    with_openrouter_key { agent.run(task, shell) }
-
-    assert_equal (30 * 60) + 300 + Lemans::Agents::Miniswen::EXEC_SLACK_SEC, shell.timeouts.last
-  end
-
-  def test_a_missing_result_file_is_an_infrastructure_failure_with_the_runs_output
-    agent, task = build_agent
-    shell = TestEnvironment.new
-
-    error = assert_raises(Lemans::InfrastructureError) do
-      with_openrouter_key { agent.run(task, shell) }
-    end
-
-    assert_match(/no usable result file/, error.message)
-  end
-
-  def test_a_missing_provider_credential_aborts_before_the_sandbox_runs_anything
-    agent, task = build_agent
-    shell = TestEnvironment.new
-
-    error = assert_raises(Lemans::ConfigError) do
-      with_openrouter_key(nil) { agent.run(task, shell) }
-    end
-
-    assert_match(/openrouter_api_key/, error.message)
-    assert_empty shell.commands
+    assert_equal 100, loop_config.instance_variable_get(:@max_steps)
+    assert_equal 300, loop_config.instance_variable_get(:@exec_timeout)
+    assert_equal 0, loop_config.instance_variable_get(:@max_output_tokens)
+    assert_in_delta 5.0, loop_config.instance_variable_get(:@max_cost)
   end
 end

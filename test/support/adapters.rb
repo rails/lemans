@@ -5,10 +5,10 @@ require "fileutils"
 # A sandbox made of a Hash, so the phases around verification can be tested without
 # paying for one. It answers only the commands the harness actually issues.
 class TestEnvironment < Lemans::Environment
-  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches, :last_exec_env
+  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches
 
-  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil, labels: {}, network: nil)
-    super(image: nil, resources: nil, network:, labels:)
+  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil, labels: {}, network: nil, image: nil, resources: nil, **)
+    super(image:, resources:, network:, labels:, **)
     @files = files
     @on_command = on_command
     @fails = fails
@@ -24,7 +24,13 @@ class TestEnvironment < Lemans::Environment
     @trees = 0
   end
 
-  def fresh(network:, labels:)
+  def build(_backend, network:, labels:, **)
+    if labels.fetch("lemans.phase") == "agent"
+      @network = network
+      @labels = labels
+      return self
+    end
+
     sandbox = TestEnvironment.new(on_command: @on_command, fails: @fails, refuses: @refuses, crashes: @crashes, network:, labels:)
     fresh_sandboxes << sandbox
     sandbox
@@ -33,7 +39,6 @@ class TestEnvironment < Lemans::Environment
   def start = self
 
   def exec(command, timeout: nil, env: {})
-    @last_exec_env = env
     @commands << command
     @timeouts << timeout
     raise Lemans::InfrastructureError, "the sandbox went away" if @fails&.match?(command)

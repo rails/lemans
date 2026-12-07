@@ -156,7 +156,7 @@ module Lemans
     attr_reader :id, :task, :agent, :model, :index,
                 :profile_digest, :task_digest, :revision
 
-    attr_accessor :tags, :metadata, :restarted_from, :total_steps, :placement, :executor_latency
+    attr_accessor :tags, :metadata, :restarted_from, :total_steps
 
     attr_reader :phases, :steps
 
@@ -295,8 +295,7 @@ module Lemans
 
     def as_json(**)
       {
-        trial: id, task:, agent:, placement:, model:, index:,
-        executor_latency_ms: executor_latency && (executor_latency * 1000).round(3),
+        trial: id, task:, agent:, model:, index:,
         profile_digest:, task_digest:, revision: revision&.as_json,
         restarted_from: restarted_from&.as_json,
         lemans_version: VERSION,
@@ -310,10 +309,8 @@ module Lemans
 
     class << self
       def from_json(data)
-        agent, placement = agent_and_placement_from(data)
         result = new(
-          **data.slice(:task, :model, :index, :profile_digest, :task_digest),
-          agent:,
+          **data.slice(:task, :agent, :model, :index, :profile_digest, :task_digest),
           # 0.2.x releases spell the id `run:`.
           id: data[:trial] || data[:run],
           revision: revision_from(data)
@@ -322,8 +319,6 @@ module Lemans
         result.metadata = data[:metadata] || {}
         result.restarted_from = Restart.new(**data[:restarted_from]) if data[:restarted_from]
         result.total_steps = data[:total_steps]
-        result.placement = placement
-        result.executor_latency = data[:executor_latency_ms]&.fdiv(1000)
         phases_from(data).each { result.phases << it }
 
         # Steps first: the stored outcome/usage below override the aggregates.
@@ -366,17 +361,6 @@ module Lemans
       end
 
       private
-
-      # Legacy files recorded miniswen as two separate agents, depending on placement: "miniswen-installed" and "miniswen".
-      def agent_and_placement_from(data)
-        case (name = data[:agent])
-        when "miniswen-installed" then [ "miniswen", "executor" ]
-        when "miniswen"
-          placement = data[:placement] || (Gem::Version.new(data[:lemans_version] || "0") <= Gem::Version.new("1.6.0") ? "host" : "executor")
-          [ name, placement ]
-        else [ name, data[:placement] ]
-        end
-      end
 
       # Legacy files spell revision `bench:`.
       def revision_from(data)

@@ -58,15 +58,13 @@ class TrialTest < Minitest::Test
     Dir.mktmpdir do |dir|
       store = Lemans::Stores::FS.new(dir)
       env = sandbox
-      result = build_trial(env, store:).run
+      result = run_trial(environment: env, store:)
 
       assert_equal :completed, result.status
       assert_predicate result, :scored?
       assert_in_delta 1.0, result.reward
       assert_in_delta 0.0, result.usage.cost_usd
       assert_equal "oracle", result.agent
-      assert_equal "host", result.placement
-      assert result.as_json.key?(:executor_latency_ms)
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
 
@@ -90,33 +88,11 @@ class TrialTest < Minitest::Test
     end
   end
 
-  def test_host_latency_is_measured_once_outside_agent_phases
-    with_multistep_task do |task|
-      task.config.agent.placement = "host"
-      agent = Lemans::Agents.build("miniswen", profile: task.config.agent)
-      env = sandbox
-      trial = Lemans::Trial.new(task, agent:, environment: env)
-      times = [ 0, 0.003, 1, 1.100, 2, 2.001, 3, 3.004, 4, 4.002 ]
-      clock = lambda do
-        assert_equal :environment_setup, trial.result.phases.last.name
-        assert_predicate trial.result.phases.last, :finished?
-        times.shift
-      end
-      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
-      trial.stub(:monotonic, clock) { agent.stub(:run, response) { trial.run } }
-
-      assert_equal :completed, trial.result.status, trial.result.detail
-      assert_equal 5, env.commands.count("true")
-      assert_equal 2, trial.result.steps.size
-      assert_in_delta 3.0, trial.result.as_json.fetch(:executor_latency_ms)
-    end
-  end
-
   def test_a_task_may_open_named_hosts_to_its_verifier
     task = load_task
     task.verifier.environment.network = Lemans::Config::NetworkPolicy.new("allowlist", [ "rubygems.org" ])
     env = sandbox
-    Lemans::Trial.new(task, agent: "oracle", environment: env).run
+    run_trial(task, agent: "oracle", environment: env)
 
     assert_equal [ "rubygems.org" ], env.fresh_sandboxes.fetch(0).policies.last.hosts
   end
@@ -129,7 +105,7 @@ class TrialTest < Minitest::Test
         grading: { base_credit: 0.6, points: { "T#test_extra" => 1, "T#test_bonus" => 1 } }
       )
     })
-    result = build_trial(env).run
+    result = run_trial(environment: env)
 
     assert_in_delta 1.0, result.reward
     assert_in_delta 0.8, result.credit
@@ -160,7 +136,7 @@ class TrialTest < Minitest::Test
         )
       })
       task = Lemans::TaskDefinition.load_from_directory(load_config, dir)
-      result = Lemans::Trial.new(task, agent: "nop", environment: env).run
+      result = run_trial(task, agent: "nop", environment: env)
 
       assert_equal({ "archspec" => true, "webhooks" => false }, result.features)
     end
@@ -179,21 +155,16 @@ class TrialTest < Minitest::Test
   def test_a_nop_trial_is_scored_zero_rather_than_invalid
     task = load_task
     task.config.agent.models = []
-    [ nil, "executor" ].each do |placement|
-      task.config.agent.placement = placement
-      result = Lemans::Trial.new(task, agent: "nop", environment: sandbox(reward: "0")).run
+    result = run_trial(task, environment: sandbox(reward: "0"), agent: "nop")
 
-      assert_in_delta 0.0, result.reward
-      assert_predicate result, :scored?
-      assert_equal placement || "host", result.placement
-      assert_equal result.placement == "host", result.as_json.key?(:executor_latency_ms)
-    end
+    assert_in_delta 0.0, result.reward
+    assert_predicate result, :scored?
   end
 
   def test_a_sandbox_that_never_started_is_an_environment_error
     env = sandbox
     env.define_singleton_method(:start) { raise Lemans::InfrastructureError, "the daemon is down" }
-    result = build_trial(env).run
+    result = run_trial(environment: env)
 
     assert_equal :environment_error, result.status
     assert_predicate result, :invalid?
@@ -202,7 +173,7 @@ class TrialTest < Minitest::Test
 
   def test_a_solution_that_fails_is_an_agent_error_and_the_sandbox_still_stops
     broken = sandbox(refuses: /solve\.sh/)
-    result = build_trial(broken).run
+    result = run_trial(environment: broken)
 
     assert_equal :agent_error, result.status
     assert_predicate broken, :stopped
@@ -211,7 +182,7 @@ class TrialTest < Minitest::Test
   def test_an_agent_killed_mid_run_still_leaves_its_patch
     store = TestStore.new
     env = sandbox(fails: /solve\.sh/)
-    result = Lemans::Trial.new(load_task, agent: "oracle", environment: env, store:).run
+    result = run_trial(load_task, agent: "oracle", environment: env, store:)
 
     assert_equal :agent_error, result.status
     assert_includes store.files.keys, "agent.patch"
@@ -224,14 +195,14 @@ class TrialTest < Minitest::Test
     end
 
     store = TestStore.new
-    result = Lemans::Trial.new(load_task, agent:, environment: sandbox, store:).run
+    result = run_trial(load_task, agent:, environment: sandbox, store:)
 
     assert_equal :accounting_error, result.status
     assert_includes store.files.keys, "agent.patch"
   end
 
   def test_a_sandbox_that_dies_while_verifying_is_a_verifier_error
-    result = build_trial(sandbox(fails: /test\.sh/)).run
+    result = run_trial(environment: sandbox(fails: /test\.sh/))
 
     assert_equal :verifier_error, result.status
     assert_predicate result, :invalid?
@@ -240,7 +211,7 @@ class TrialTest < Minitest::Test
   def test_patch_transfer_failures
     store = TestStore.new
     env = sandbox(refuses: /diff --binary/)
-    result = build_trial(env, store:).run
+    result = run_trial(environment: env, store:)
 
     assert_equal :environment_error, result.status
     assert_nil result.reward
@@ -248,7 +219,7 @@ class TrialTest < Minitest::Test
     assert_empty env.fresh_sandboxes
 
     env = sandbox(refuses: /apply --binary --whitespace=nowarn .*agent\.patch/)
-    result = build_trial(env, store:).run
+    result = run_trial(environment: env, store:)
 
     assert_equal :verifier_error, result.status
     assert_nil result.reward
@@ -260,7 +231,7 @@ class TrialTest < Minitest::Test
   def test_a_harness_bug_is_recorded_as_a_crash_not_lost
     env = sandbox
     env.define_singleton_method(:start) { raise "the harness tripped over itself" }
-    result = build_trial(env).run
+    result = run_trial(environment: env)
 
     assert_equal :harness_crash, result.status
     assert_match(/RuntimeError: the harness tripped/, result.detail)
@@ -279,7 +250,7 @@ class TrialTest < Minitest::Test
         files["/logs/verifier/checks.txt"] = files.fetch("/tmp/previous-release", "first gate")
         files["/tmp/previous-release"] = "saved release"
       })
-      result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:).run
+      result = run_trial(task, agent: "oracle", environment: env, store:)
 
       assert_equal :completed, result.status
       assert_in_delta 1.0, result.reward
@@ -318,7 +289,7 @@ class TrialTest < Minitest::Test
       task.dir.join("verification_test.1.rb").delete
       store = TestStore.new
       env = sandbox
-      result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:).run
+      result = run_trial(task, agent: "oracle", environment: env, store:)
 
       assert_in_delta 1.0, result.reward
       assert_equal %i[environment_setup agent.1 agent.2 verifier], result.phases.map(&:name)
@@ -331,7 +302,7 @@ class TrialTest < Minitest::Test
     with_multistep_task do |task|
       store = TestStore.new
       env = sandbox(reward: "0")
-      result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:).run
+      result = run_trial(task, agent: "oracle", environment: env, store:)
 
       assert_in_delta 0.0, result.reward
       assert_predicate result, :scored?
@@ -357,7 +328,7 @@ class TrialTest < Minitest::Test
     end
 
     store = TestStore.new
-    result = Lemans::Trial.new(load_task, agent:, environment: sandbox, store:).run
+    result = run_trial(load_task, agent:, environment: sandbox, store:)
 
     assert_equal :agent_error, result.status
     assert_equal "the model went away", result.detail
@@ -368,18 +339,6 @@ class TrialTest < Minitest::Test
     assert_equal "{}\n", store.files["session.jsonl"]
     # A failed agent phase grades nothing.
     assert_nil store.files["verifier.log"]
-  end
-
-  def test_restart_placement_preserves_the_bench_profile
-    task = load_task
-    task.config.agent.placement = "executor"
-    source = Lemans::Result.from_task(task, model: task.config.models.first, agent: "miniswen")
-    source.placement = "host"
-
-    trial = Lemans::Trial.new(task, restart_from: source, environment: sandbox)
-
-    assert_equal "host", trial.result.placement
-    assert_equal "executor", task.config.agent.placement
   end
 
   def test_a_restart_replays_the_settled_steps_and_continues
@@ -398,7 +357,7 @@ class TrialTest < Minitest::Test
           "trajectory.2.json" => "{}" }.each { |path, contents| store.save_artifact(source, contents, path:) }
 
         env = sandbox
-        result = Lemans::Trial.new(task, agent: "oracle", environment: env, store:, restart_from: source).run
+        result = run_trial(task, agent: "oracle", environment: env, store:, restart_from: source)
 
         assert_equal :completed, result.status
         assert_in_delta 1.0, result.reward
@@ -461,7 +420,7 @@ class TrialTest < Minitest::Test
                                                       "agent.result.2.json" => '{"messages":[]}' })
         agent = recording_agent
         env = sandbox
-        result = Lemans::Trial.new(task, agent:, environment: env, store:, restart_from: source, restart_mode: :recover).run
+        result = run_trial(task, agent:, environment: env, store:, restart_from: source, restart_mode: :recover)
 
         assert_equal :completed, result.status
         assert_equal Lemans::Result::Restart.new(trial: source.id, step: 2, mode: "recover"), result.restarted_from
@@ -493,7 +452,7 @@ class TrialTest < Minitest::Test
                                        artifacts: { "agent.patch" => "half done\n", "agent.result.json" => '{"messages":[]}' })
       agent = recording_agent
       env = sandbox
-      result = Lemans::Trial.new(task, agent:, environment: env, store:, restart_from: source, restart_mode: :recover).run
+      result = run_trial(task, agent:, environment: env, store:, restart_from: source, restart_mode: :recover)
       replay = env.commands.index { it.include?("apply --binary") && it.include?("agent.patch") }
       savepoint = env.commands.each_index.select { env.commands[it].include?("write-tree") }[1]
 
@@ -517,7 +476,7 @@ class TrialTest < Minitest::Test
                                          artifacts: { "agent.1.patch" => "step one\n", "trajectory.1.json" => "{}", "checks.1.txt" => "old" })
         agent = recording_agent
         env = sandbox
-        result = Lemans::Trial.new(task, agent:, environment: env, store:, restart_from: source, restart_mode: :reverify).run
+        result = run_trial(task, agent:, environment: env, store:, restart_from: source, restart_mode: :reverify)
 
         assert_in_delta 1.0, result.reward
         assert_equal 2, result.steps.size
@@ -543,8 +502,6 @@ class TrialTest < Minitest::Test
                                        phases: [ [ :environment_setup, 0, 10 ], [ :agent, 10, 100 ], [ :verifier, 100, 110 ] ],
                                        artifacts: { "agent.patch" => "the fix\n", "trajectory.json" => "{}" })
       env = sandbox
-      source.placement = "host"
-      source.executor_latency = 0.125
       result = Lemans::Agents.stub(:build, ->(*) { flunk "final reverification constructed an agent" }) do
         Lemans::Trial.new(task, environment: env, store:, restart_from: source, restart_mode: :reverify).run
       end
@@ -552,8 +509,6 @@ class TrialTest < Minitest::Test
       assert_in_delta 1.0, result.reward
       assert_predicate env, :stopped
       assert_empty env.fresh_sandboxes
-      assert_equal "host", result.placement
-      assert_in_delta 0.125, result.executor_latency
       assert_equal [ "the fix\n" ], env.submitted_patches
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
       assert_equal "{}", store.read_artifact(result, "trajectory.json")

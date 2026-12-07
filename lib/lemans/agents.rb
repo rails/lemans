@@ -7,7 +7,8 @@ module Lemans
     REGISTRY = {
       "nop" => "Nop",
       "oracle" => "Oracle",
-      "miniswen" => "Miniswen"
+      "miniswen" => "Miniswen",
+      "miniswen-installed" => "MiniswenInstalled"
     }.freeze
 
     @registered = {}

@@ -3,7 +3,6 @@
 require "json"
 require "shellwords"
 require "time"
-require "timeout"
 
 module Lemans
   # One task, one agent, one reward. Only what happens inside the agent phase
@@ -25,29 +24,19 @@ module Lemans
       if verification_only?
         @agent_name = restart_from.agent
       else
-        @agent_name = agent.is_a?(Agent) ? agent.name : (agent || restart_from&.agent || config.agent_name)
-        @agent = if agent.is_a?(Agent)
-          agent
-        else
-          profile = config.agent
-          if restart_from&.placement
-            profile = profile.dup
-            profile.placement = restart_from.placement
-          end
-          Agents.build(agent_name, profile:, model: @model)
-        end
+        @agent = agent.is_a?(Agent) ? agent : Agents.build(agent || restart_from&.agent || config.agent_name, profile: config.agent, model: @model)
+        @agent_name = @agent.name
       end
 
       @result = result || Result.from_task(task, model: @model, agent: agent_name)
-      @result.placement = @agent ? @agent.placement : restart_from.placement
-      @result.executor_latency = restart_from.executor_latency if verification_only?
 
       @environment =
         if environment.is_a?(Environment)
           environment
         else
+          @backend = environment || config.backend
           Environments.build(
-            environment || config.backend,
+            @backend,
             image: task.environment_image,
             resources: task.environment.resources,
             network: task.environment.network,
@@ -65,7 +54,7 @@ module Lemans
       @verifier_environment = nil
       @submitted_patch = nil
       @current_step_index = nil
-      @recovered_duration = nil
+      @recovered_since = nil
     end
 
     def run
@@ -93,29 +82,25 @@ module Lemans
 
       adopt_phases! if restart_from
 
-      probed = false
       pending = restart_mode
       each_step(from: restart_from ? restart_step : 1) do |step_task|
         mode, pending = pending, nil
 
         unless mode == :reverify
           history = restart_artifact("agent.result.json") if mode == :recover
-          if result.placement == "host" && !probed
-            result.executor_latency = measure_executor_latency
-            probed = true
-          end
-          response = phase(:agent, started_at: (Time.now.utc - @recovered_duration if mode == :recover)) do
-            agent.run(step_task, agent_environment, history:)
-          rescue InfrastructureError, ::Miniswen::InfrastructureError => e
-            # Mark the failure here, where the agent phase is still known
-            result.failed!(:agent_error, e.message)
-            salvage_patch!
-            raise
-          rescue ::Miniswen::AccountingError
-            # Classified by the outer rescue; the work is still on disk
-            salvage_patch!
-            raise
-          end
+          response =
+            phase(:agent, started_at: (@recovered_since if mode == :recover)) do
+              agent.run(step_task, agent_environment, history:)
+            rescue InfrastructureError, ::Miniswen::InfrastructureError => e
+              # Mark the failure here, where the agent phase is still known
+              result.failed!(:agent_error, e.message)
+              salvage_patch!
+              raise
+            rescue ::Miniswen::AccountingError
+              # Classified by the outer rescue; the work is still on disk
+              salvage_patch!
+              raise
+            end
 
           # Whatever the agent brought back is evidence, a failed run's included
           save_trajectory!(response.trajectory)
@@ -189,27 +174,6 @@ module Lemans
 
     private
 
-    def measure_executor_latency
-      samples = []
-      begin
-        Timeout.timeout(5) do
-          5.times do
-            started = monotonic
-            environment.exec!("true", timeout: 5)
-            samples << monotonic - started
-          end
-        end
-      rescue Timeout::Error, IOError, SystemCallError, InfrastructureError, ::Miniswen::InfrastructureError
-        # A partial calibration can still supply a median.
-      end
-      return if samples.empty?
-
-      samples.sort!
-      (samples[(samples.size - 1) / 2] + samples[samples.size / 2]) / 2
-    end
-
-    def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
     def verification_only? = restart_mode == :reverify && restart_step == task.steps
 
     def prepare_environment!(sandbox)
@@ -234,16 +198,21 @@ module Lemans
       end
     end
 
+    def build_verifier_environment
+      options = {
+        image: environment.image, resources: environment.resources, network: task.environment.network,
+        build_timeout: environment.build_timeout, ttl: environment.ttl,
+        labels: environment.labels.merge("lemans.phase" => "verifier")
+      }
+      @backend ? Environments.build(@backend, **options) : environment.class.new(**options)
+    end
+
     def verify_submission!(step_task, pending_patches, &evidence_collector)
       if @verifier_environment
         @submitted_patch.restore!
         @verifier_environment.exec!("rm -rf -- #{Shellwords.escape(task.verifier.logs_dir)}")
       else
-        @verifier_environment = if verification_only?
-          environment
-        else
-          environment.fresh(network: task.environment.network, labels: environment.labels.merge("lemans.phase" => "verifier"))
-        end
+        @verifier_environment = verification_only? ? environment : build_verifier_environment
         prepare_environment!(@verifier_environment)
         @verifier_environment.switch_network_policy!(step_task.verifier.environment.network)
         @submitted_patch = Patch.new(task, @verifier_environment)
@@ -344,7 +313,7 @@ module Lemans
       when :recover
         result.adopt_phases!(restart_from, names, through: agent_phase, now:)
         partial = restart_from.phases.find { it.name == agent_phase }
-        @recovered_duration = partial.finished_at - partial.started_at
+        @recovered_since = now - (partial.finished_at - partial.started_at)
       else
         result.adopt_phases!(restart_from, names, now:)
       end

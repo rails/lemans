@@ -11,19 +11,14 @@ class OracleTest < Minitest::Test
   # the same three lines into every task.
   def test_a_bare_solution_patch_is_applied_by_the_oracle_itself
     with_solution("solution.patch" => "diff --git a/x b/x\n") do |task|
-      profile = Lemans::Config::Agent.new("oracle")
-      [ nil, "executor" ].each do |placement|
-        profile.placement = placement
-        agent = Lemans::Agents::Oracle.new(profile:)
-        fake = TestEnvironment.new
-        agent.run(task, fake)
+      fake = TestEnvironment.new
+      oracle.run(task, fake)
 
-        command = fake.commands.fetch(0)
-        assert_equal placement || "host", agent.placement
-        assert_includes command, "cd /app && git apply"
-        assert_includes command, "/solution/solution.patch"
-        assert_includes fake.uploads.map(&:last), "/solution/solution.patch"
-      end
+      command = fake.commands.fetch(0)
+
+      assert_includes command, "cd /app && git apply"
+      assert_includes command, "/solution/solution.patch"
+      assert_includes fake.uploads.map(&:last), "/solution/solution.patch"
     end
   end
 

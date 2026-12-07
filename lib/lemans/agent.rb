@@ -4,8 +4,6 @@ module Lemans
   # What the harness asks of an agent: install yourself, then work on the
   # task. The name-to-class registry lives on the Agents module.
   class Agent
-    DEFAULT_PLACEMENT = "host"
-
     # What one run of an agent produced. Outcome and usage are the core
     # Result's parts; trajectory, the raw self-reported result, the error, and
     # extra artifacts (file name => contents) are optional — the trial persists
@@ -16,7 +14,7 @@ module Lemans
       def error? = !error.nil?
     end
 
-    attr_reader :profile, :model, :placement
+    attr_reader :profile, :model
 
     # Whether #run can go on from the history (raw result) of an interrupted run
     def self.recoverable? = false
@@ -25,11 +23,6 @@ module Lemans
       @profile = profile
 
       @model = model || profile.model
-      raise ConfigError, "#{self.class} needs a model to drive" if @model.to_s.empty?
-
-      @placement = profile.placement || self.class::DEFAULT_PLACEMENT
-
-      validate_profile
     end
 
     def name = self.class::NAME
@@ -40,14 +33,8 @@ module Lemans
 
     # Run the task.
     def run(task, environment, history: nil)
-      send("run_on_#{placement}", task, environment, history:)
+      raise NotImplementedError
     end
-
-    def run_on_host(task, environment, history: nil) = raise(NotImplementedError)
-
-    def run_on_executor(task, environment, history: nil) = raise(NotImplementedError)
-
-    def validate_profile = nil
 
     private
 

@@ -6,11 +6,29 @@ require "tempfile"
 
 class CodexAgent < Lemans::Agent
   NAME = "codex"
-  DEFAULT_PLACEMENT = "executor"
   STATE = "/run/lemans-codex"
   PATH = 'export HOME="${HOME:-/root}"; export PATH="$HOME/.local/bin:$PATH"'
 
   def self.recoverable? = true
+
+  def initialize(...)
+    super
+
+    @auth = credentials
+    host = @auth["OPENAI_API_KEY"] ? "api.openai.com" : "chatgpt.com"
+    policy = profile.environment.network
+    unless policy.public? || policy.domains.include?(host)
+      raise Lemans::ConfigError, "codex: the agent network must reach #{host}"
+    end
+
+    limits = []
+    limits << "agent.step_limit" if profile.step_limit&.positive?
+    limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
+    limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
+    # Cost estimates are available only after Codex exits, so they cannot enforce a budget.
+    limits << "agent.cost_limit" if profile.cost_limit
+    warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
+  end
 
   def install(_task, environment)
     installed = environment.exec!(<<~SH, timeout: 300)
@@ -24,7 +42,7 @@ class CodexAgent < Lemans::Agent
     @version = installed.output.lines.last.to_s.strip.delete_prefix("codex-cli ")
   end
 
-  def run_on_executor(task, environment, history: nil)
+  def run(task, environment, history: nil)
     prior = Rollout.recover(history) if history
     elapsed = (prior&.dig("timing", "executor_elapsed_seconds") || prior&.dig("timing", "host_elapsed_seconds")).to_f
     remaining = timeout.positive? ? timeout - elapsed : 0
@@ -130,25 +148,6 @@ class CodexAgent < Lemans::Agent
 
   def response_ids(records)
     Array(records).filter_map { it.dig("payload", "response_id") if it["type"] == "token_usage_record" }
-  end
-
-  def validate_profile
-    raise Lemans::ConfigError, "codex requires executor placement" unless placement == "executor"
-
-    @auth = credentials
-    host = @auth["OPENAI_API_KEY"] ? "api.openai.com" : "chatgpt.com"
-    policy = profile.environment.network
-    unless policy.public? || policy.domains.include?(host)
-      raise Lemans::ConfigError, "codex: the agent network must reach #{host}"
-    end
-
-    limits = []
-    limits << "agent.step_limit" if profile.step_limit&.positive?
-    limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
-    limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
-    # Cost estimates are available only after Codex exits, so they cannot enforce a budget.
-    limits << "agent.cost_limit" if profile.cost_limit
-    warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
   end
 
   def credentials

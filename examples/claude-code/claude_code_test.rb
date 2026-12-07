@@ -51,20 +51,17 @@ class ClaudeCodeTest < Minitest::Test
 
   def test_executor_requirements
     assert_predicate ClaudeCodeAgent, :recoverable?
-    assert_equal "executor", @agent.placement
     assert_equal @profile.model, @agent.model
-    @profile.placement = "host"
-    assert_raises(Lemans::ConfigError) { ClaudeCodeAgent.new(profile: @profile) }
   end
 
   def test_unsupported_profile_settings
     _, warning = capture_io { ClaudeCodeAgent.new(profile: @profile) }
-    assert_equal "The claude-code plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
+    assert_equal "claude-code plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
 
     @profile.max_output_tokens = 32
     @profile.cost_limit = 0.1
     _, warning = capture_io { ClaudeCodeAgent.new(profile: @profile) }
-    assert_equal "The claude-code plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
+    assert_equal "claude-code plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
 
     @profile.step_limit = @profile.exec_timeout = @profile.max_output_tokens = 0
     @profile.cost_limit = nil

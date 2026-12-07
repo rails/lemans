@@ -37,11 +37,6 @@ class CodexAgentTest < Minitest::Test
     assert_equal CodexAgent, Lemans::Agents.lookup("codex")
     assert_predicate CodexAgent, :recoverable?
 
-    profile.placement = "host"
-    error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
-    assert_equal "codex requires executor placement", error.message
-
-    profile.placement = nil
     _, warning = capture_io { build_agent(profile, credentials) }
     assert_equal "codex plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
 
@@ -52,19 +47,9 @@ class CodexAgentTest < Minitest::Test
 
     profile.step_limit = profile.exec_timeout = profile.max_output_tokens = 0
     profile.cost_limit = nil
-    assert_silent { assert_equal "executor", build_agent(profile, credentials).placement }
-    profile.placement = "executor"
-    assert_equal "executor", build_agent(profile, credentials).placement
+    assert_silent { build_agent(profile, credentials) }
     profile.environment.network = Lemans::Config::NetworkPolicy.new("none")
     assert_equal "codex: the agent network must reach api.openai.com", assert_raises(Lemans::ConfigError) { build_agent(profile, credentials) }.message
-  end
-
-  def test_recorded_placement
-    data = { task: "hello-world", agent: "codex", model: "test-model" }
-
-    %w[host executor].each do |placement|
-      assert_equal placement, Lemans::Result.from_json(data.merge(placement:)).placement
-    end
   end
 
   def test_install_cli
@@ -146,11 +131,9 @@ class CodexAgentTest < Minitest::Test
       write_rollouts(environment, task.instruction)
       [ [ { type: "thread.started", thread_id: "thread" }, { type: "turn.completed" } ], 0 ]
     end
-    result = Lemans::Trial.new(task, agent:, environment:, store:).run
+    result = run_trial(task, agent:, environment:, store:)
 
     assert_equal :completed, result.status, result.detail
-    assert_equal "executor", result.placement
-    assert_nil result.executor_latency
     assert_equal 50, result.usage.input_tokens
     assert_equal 3, result.usage.steps
     raw = JSON.parse(store.read_artifact(result, "agent.result.json"))

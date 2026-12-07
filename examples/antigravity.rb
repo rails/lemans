@@ -7,7 +7,6 @@ require "tempfile"
 
 class AntigravityAgent < Lemans::Agent
   NAME = "antigravity"
-  DEFAULT_PLACEMENT = "executor"
   ROOT = "/opt/lemans-antigravity"
   STATE = "/run/lemans-antigravity"
   SYSTEM_ENV = { "PATH" => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "BASH_ENV" => "/dev/null" }.freeze
@@ -15,8 +14,8 @@ class AntigravityAgent < Lemans::Agent
 
   def self.recoverable? = true
 
-  def validate_profile
-    raise Lemans::ConfigError, "antigravity requires executor placement" unless placement == "executor"
+  def initialize(...)
+    super
 
     @auth_file = File.expand_path(ENV.fetch("LEMANS_ANTIGRAVITY_AUTH_FILE", "~/.gemini/antigravity-cli/antigravity-oauth-token"))
     @api_key = ENV["GEMINI_API_KEY"] unless File.file?(@auth_file)
@@ -56,7 +55,7 @@ class AntigravityAgent < Lemans::Agent
     @executor = environment
   end
 
-  def run_on_executor(task, environment, history: nil)
+  def run(task, environment, history: nil)
     prior = Session.recover(history) if history
     elapsed = prior&.dig("timing", "executor_elapsed_seconds").to_f
     remaining = timeout.positive? ? timeout - elapsed : 0

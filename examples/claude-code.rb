@@ -32,7 +32,6 @@ require "tempfile"
 
 class ClaudeCodeAgent < Lemans::Agent
   NAME = "claude-code"
-  DEFAULT_PLACEMENT = "executor"
 
   CREDENTIALS = %w[CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY].freeze
   PATH = "export PATH=$HOME/.local/bin:$PATH;"
@@ -49,8 +48,9 @@ class ClaudeCodeAgent < Lemans::Agent
 
   def self.recoverable? = true
 
-  def validate_profile
-    raise Lemans::ConfigError, "claude-code requires executor placement" unless placement == "executor"
+  def initialize(...)
+    super
+
     raise Lemans::ConfigError, "claude-code: export one of #{CREDENTIALS.join(", ")}" if ENV.slice(*CREDENTIALS).empty?
 
     policy = profile.environment.network
@@ -72,7 +72,7 @@ class ClaudeCodeAgent < Lemans::Agent
                       timeout: 300)
   end
 
-  def run_on_executor(task, environment, history: nil)
+  def run(task, environment, history: nil)
     prior = Recovery.new(history) if history
     id = prior&.id || SecureRandom.uuid
     remaining = timeout

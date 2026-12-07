@@ -21,12 +21,9 @@ class AntigravityTest < Minitest::Test
     @task = load_task
   end
 
-  def test_executor_placement
+  def test_requires_unikraft
     assert_predicate AntigravityAgent, :recoverable?
-    assert_equal "executor", @agent.placement
     assert_raises(Lemans::ConfigError) { @agent.install(@task, TestEnvironment.new) }
-    @profile.placement = "host"
-    assert_raises(Lemans::ConfigError) { AntigravityAgent.new(profile: @profile) }
   end
 
   def test_native_transcript

@@ -6,7 +6,7 @@ class AgentsTest < Minitest::Test
   class TestAgent < Lemans::Agent
     NAME = "test-agent"
 
-    def run_on_executor(_task, _environment, history: nil) = Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
+    def run(_task, _environment) = Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
   end
 
   def teardown
@@ -17,18 +17,13 @@ class AgentsTest < Minitest::Test
   def test_register
     Lemans::Agents.register(TestAgent::NAME, TestAgent)
     config = Lemans::Config::Agent.new(TestAgent::NAME, "some/model")
-    config.placement = "executor"
 
     agent = Lemans::Agents.build(TestAgent::NAME, profile: config, model: "other/model")
 
-    assert_equal "executor", agent.placement
     assert_instance_of TestAgent, agent
     assert_equal "other/model", agent.model
     assert_includes Lemans::Agents.names, TestAgent::NAME
     assert_instance_of Lemans::Agents::Oracle, Lemans::Agents.build("oracle", profile: config)
-
-    config.placement = "host"
-    assert_equal "host", Lemans::Agents.build(TestAgent::NAME, profile: config).placement
   end
 
   def test_override_builtin
@@ -50,6 +45,6 @@ class AgentsTest < Minitest::Test
       Lemans::Agents.build("nope", profile: Lemans::Config::Agent.new("nope", "some/model"))
     end
 
-    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, test-agent)", error.message
+    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, miniswen-installed, test-agent)", error.message
   end
 end

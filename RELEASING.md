@@ -9,7 +9,7 @@ We're (kinda) using semantic versioning:
 - Breaking API changes should be avoided in minor and patch releases.
 - Breaking dependencies changes (e.g., dropping older Ruby support) could be released in minor versions.
 
-**Release order matters:** if the miniswen version has changed since its last release, release miniswen first. The `miniswen` agent installs miniswen from RubyGems at the exact version packaged with lemans (`gem install miniswen -v <Miniswen::VERSION>`), so that version must be published before a lemans release ships it.
+**Release order matters:** if the miniswen version has changed since its last release, release miniswen first. The `miniswen-installed` agent installs miniswen from RubyGems at the exact version packaged with lemans (`gem install miniswen -v <Miniswen::VERSION>`), so that version must be published before a lemans release ships it.
 
 ## Releasing lemans
 
