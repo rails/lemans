@@ -80,10 +80,10 @@ module Lemans
                 "-m", model.to_s,
                 *(history ? [ "--continue-from", HISTORY_PATH ] : [ "-p", task.instruction ]),
                 "--results-path", RESULTS_PATH,
-                "--max-steps", profile.step_limit, "--max-time", profile.timeout.to_i,
-                "--exec-timeout", profile.exec_timeout.to_i,
+                "--max-steps", profile.step_limit, "--max-time", profile.timeout,
+                "--exec-timeout", profile.exec_timeout,
                 "--max-output-tokens", profile.max_output_tokens ]
-        argv += [ "--max-cost", profile.cost_limit.to_i ] if profile.cost_limit
+        argv += [ "--max-cost", profile.cost_limit ] if profile.cost_limit
         argv += [ "--workdir", task.environment.workdir ]
         argv += [ "--allow-hosts", allowed_hosts.join(",") ] if allowed_hosts.any?
         argv.map { Shellwords.escape(it.to_s) }.join(" ")

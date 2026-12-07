@@ -76,6 +76,15 @@ class MiniswenInstalledTest < Minitest::Test
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
   end
 
+  def test_fractional_cost_limit
+    agent, task = build_agent
+    agent.profile.cost_limit = 0.25
+    shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
+    with_openrouter_key { agent.run(task, shell) }
+
+    assert_includes shell.commands.last, "--max-cost 0.25"
+  end
+
   def test_a_history_ships_to_the_sandbox_in_place_of_the_prompt
     agent, task = build_agent
     shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
