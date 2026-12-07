@@ -89,6 +89,7 @@ class MiniswenInstalledTest < Minitest::Test
     assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
     assert_equal "submitted", trajectory.dig("extra", "status")
     assert_equal "miniswen-installed", trajectory.dig("agent", "name")
+    assert_equal Miniswen::VERSION, trajectory.dig("agent", "version")
     # The raw remote result rides the response, for the trial to keep.
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
   end
