@@ -31,16 +31,33 @@ class MiniswenInstalledTest < Minitest::Test
     JSON.generate(loop_agent.run("task").to_h)
   end
 
-  def test_install_puts_the_pinned_gem_and_refreshes_the_registry_while_the_network_is_open
+  def test_install_sources
+    original = ENV.delete("LEMANS_MINISWEN_GEM")
     agent, task = build_agent
-    shell = TestEnvironment.new
+    registry = TestEnvironment.new
+    refresh = "miniswen _#{Miniswen::VERSION}_ --refresh-registry"
+    agent.install(task, registry)
 
-    agent.install(task, shell)
+    assert_empty registry.uploads
+    assert_equal [ "gem install miniswen -v #{Miniswen::VERSION} --conservative --no-document", refresh ], registry.commands
 
-    assert_equal [
-      "command -v miniswen >/dev/null 2>&1 || gem install miniswen -v #{Miniswen::VERSION} --no-document",
-      "miniswen --refresh-registry"
-    ], shell.commands
+    Dir.mktmpdir do |dir|
+      path = ENV["LEMANS_MINISWEN_GEM"] = File.join(dir, "development build.gem")
+      spec = Gem::Specification.new("miniswen", Miniswen::VERSION)
+      capture_io { Gem::Package.build(spec, true, false, path) }
+      sandbox = TestEnvironment.new
+      agent.install(task, sandbox)
+
+      remote = "/tmp/lemans-miniswen.gem"
+      assert_equal [ [ path, remote ] ], sandbox.uploads
+      assert_equal [ "trap 'rm -f #{remote}' EXIT; gem install #{remote} --no-document", refresh ], sandbox.commands
+
+      spec.version = "0.0.1"
+      capture_io { Gem::Package.build(spec, true, false, path) }
+      assert_raises(Lemans::ConfigError) { agent.install(task, sandbox) }
+    end
+  ensure
+    ENV["LEMANS_MINISWEN_GEM"] = original
   end
 
   def test_a_remote_run_is_downloaded_and_reported_through_the_shared_atif_tail
@@ -57,7 +74,7 @@ class MiniswenInstalledTest < Minitest::Test
     command = shell.commands.last
 
     assert command.start_with?("rm -f /tmp/lemans-miniswen.result.json && miniswen")
-    assert_includes command, "miniswen -q --no-refresh-registry --jail"
+    assert_includes command, "miniswen _#{Miniswen::VERSION}_ -q --no-refresh-registry --jail"
     assert_includes command, "-m openrouter/z-ai/glm-5.2"
     assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
     assert_includes command, "--max-steps 100"

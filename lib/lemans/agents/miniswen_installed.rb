@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "rubygems/package"
 require "shellwords"
 require "tempfile"
 
@@ -21,11 +22,20 @@ module Lemans
       EXEC_SLACK_SEC = 60
 
       def install(_task, environment)
-        environment.exec!(
-          "command -v miniswen >/dev/null 2>&1 || gem install miniswen -v #{::Miniswen::VERSION} --no-document",
-          timeout: INSTALL_TIMEOUT_SEC
-        )
-        environment.exec("miniswen --refresh-registry", timeout: INSTALL_TIMEOUT_SEC)
+        if (path = ENV["LEMANS_MINISWEN_GEM"])
+          spec = Gem::Package.new(path).spec
+          unless spec.name == "miniswen" && spec.version.to_s == ::Miniswen::VERSION
+            raise ConfigError, "LEMANS_MINISWEN_GEM must contain miniswen #{::Miniswen::VERSION}, got #{spec.full_name}"
+          end
+          remote = "/tmp/lemans-miniswen.gem"
+          environment.upload(path, remote)
+          environment.exec!("trap 'rm -f #{remote}' EXIT; gem install #{remote} --no-document", timeout: INSTALL_TIMEOUT_SEC)
+        else
+          environment.exec!("gem install miniswen -v #{::Miniswen::VERSION} --conservative --no-document", timeout: INSTALL_TIMEOUT_SEC)
+        end
+        environment.exec("miniswen _#{::Miniswen::VERSION}_ --refresh-registry", timeout: INSTALL_TIMEOUT_SEC)
+      rescue Gem::Package::FormatError => e
+        raise ConfigError, "LEMANS_MINISWEN_GEM: #{e.message}"
       end
 
       private
@@ -76,7 +86,7 @@ module Lemans
       end
 
       def command_for(task, history: nil)
-        argv = [ "miniswen", "-q", "--no-refresh-registry", "--jail",
+        argv = [ "miniswen", "_#{::Miniswen::VERSION}_", "-q", "--no-refresh-registry", "--jail",
                 "-m", model.to_s,
                 *(history ? [ "--continue-from", HISTORY_PATH ] : [ "-p", task.instruction ]),
                 "--results-path", RESULTS_PATH,

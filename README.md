@@ -400,6 +400,15 @@ The gem also ships two convenient (and 100% AI-maintained) CLIs:
 
 After checking out the repo, run `bin/setup` to install dependencies, `rake test` to run the tests, and `bin/console` for an interactive prompt.
 
+`miniswen-installed` reuses the pinned Miniswen version when present and installs it from RubyGems when missing. For a local build, run these commands from the matching Le Mans checkout on the machine that starts the benchmark.
+
+```sh
+gem build miniswen.gemspec --output /tmp/miniswen-dev.gem
+export LEMANS_MINISWEN_GEM=/tmp/miniswen-dev.gem
+```
+
+Each sandbox installs that file, even when it already has the same version. Unset the variable to return to the default for subsequent trials.
+
 ## License
 
 The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
