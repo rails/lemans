@@ -59,12 +59,6 @@ class UnikraftEnvironmentTest < Minitest::Test
 
     with_sdk(platform, plugin) do |backend|
       backend.start
-      backend.stub(:system, true) do
-        backend.with_stdio_command("codex-exec-server", "--listen", "stdio") do |argv, env:|
-          assert_equal %w[unikraft instance exec -T vm -- codex-exec-server --listen stdio], argv
-          assert_equal({ "UKC_TOKEN" => "test", "UKC_METRO" => "was", "UNIKRAFT_PROFILE_ENV" => "true" }, env)
-        end
-      end
       result = backend.exec("work")
 
       assert_equal 23, result.exit_code

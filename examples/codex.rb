@@ -1,100 +1,146 @@
 # frozen_string_literal: true
 
 require "json"
-require "open3"
 require "shellwords"
-require "timeout"
-require "tmpdir"
+require "tempfile"
 
 class CodexAgent < Lemans::Agent
   NAME = "codex"
+  DEFAULT_PLACEMENT = "executor"
+  STATE = "/run/lemans-codex"
+  PATH = 'export HOME="${HOME:-/root}"; export PATH="$HOME/.local/bin:$PATH"'
 
   def self.recoverable? = true
 
-  def initialize(...)
-    super
-    auth_file = File.expand_path(ENV["LEMANS_CODEX_AUTH_FILE"] || File.join(ENV.fetch("CODEX_HOME", "~/.codex"), "auth.json"))
-    if File.exist?(auth_file)
-      @auth_file = auth_file
-    else
-      @api_key = ENV["OPENAI_API_KEY"]
-      if @api_key.to_s.strip.empty?
-        raise Lemans::ConfigError, "codex: run codex -c 'cli_auth_credentials_store=\"file\"' login on the host " \
-                                   "(expected #{auth_file}) or export OPENAI_API_KEY"
-      end
-    end
-  end
-
   def install(_task, environment)
-    output, status = Open3.capture2e("codex", "--version")
-    raise Lemans::ConfigError, "codex: host CLI unavailable: #{output}" unless status.success?
-
-    @version = output.lines.last.to_s.strip.delete_prefix("codex-cli ")
-    @executor = environment.exec!(<<~SH, timeout: 300).output.strip
+    installed = environment.exec!(<<~SH, timeout: 300)
       set -e -o pipefail
-      export PATH="$HOME/.local/bin:$PATH"
-      if ! command -v codex-exec-server >/dev/null; then
-        version=#{Shellwords.escape(@version)}
-        asset="codex-exec-server-$(uname -m)-unknown-linux-musl"
-        mkdir -p "$HOME/.local/bin"
-        tmp=$(mktemp "$HOME/.local/bin/.codex-exec-server.XXXXXX")
-        trap 'rm -f "$tmp"' EXIT
-        curl -fsSL "https://github.com/openai/codex/releases/download/rust-v$version/$asset.tar.gz" | tar -xzO "$asset" > "$tmp"
-        chmod 755 "$tmp"
-        mv "$tmp" "$HOME/.local/bin/codex-exec-server"
+      #{PATH}
+      if ! command -v codex >/dev/null; then
+        curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
       fi
-      command -v codex-exec-server
+      codex --version
     SH
-    version = environment.exec!("#{Shellwords.escape(@executor)} --version").output.strip.delete_prefix("codex-exec-server ")
-    raise Lemans::ConfigError, "#{NAME}: executor #{version} does not match host #{@version}" unless version == @version
-  rescue Errno::ENOENT
-    raise Lemans::ConfigError, "#{NAME}: install codex on the lemans host"
+    @version = installed.output.lines.last.to_s.strip.delete_prefix("codex-cli ")
   end
 
-  def run_on_host(task, environment, history: nil)
-    Dir.mktmpdir("lemans-codex-") do |dir|
-      home = File.join(dir, "home")
-      cwd = File.join(dir, "workspace")
-      Dir.mkdir(home, 0o700)
-      Dir.mkdir(cwd)
-      history = Rollout.restore(home, history) if history
-      remaining = timeout - history&.dig("timing", "host_elapsed_seconds").to_f if timeout.positive?
-      if remaining && remaining <= 0
-        return response_for(history.except("session_id", "outcome", "error", "status", "usage"), timed_out: true)
+  def run_on_executor(task, environment, history: nil)
+    prior = Rollout.recover(history) if history
+    elapsed = (prior&.dig("timing", "executor_elapsed_seconds") || prior&.dig("timing", "host_elapsed_seconds")).to_f
+    remaining = timeout.positive? ? timeout - elapsed : 0
+    if timeout.positive? && remaining <= 0
+      return response_for(prior.except("session_id", "outcome", "error", "status", "exit_code", "usage"), timed_out: true)
+    end
+
+    with_home(task, environment) do
+      Rollout.restore(environment, prior) if prior
+
+      finished = environment.exec(command_for(task, prior&.fetch("thread_id")), timeout: remaining, env: { "CODEX_HOME" => STATE })
+      events = finished.output.each_line.filter_map do |line|
+        event = JSON.parse(line)
+        event if event.is_a?(Hash)
+      rescue JSON::ParserError
+        nil
       end
-      if @auth_file
-        File.symlink(@auth_file, File.join(home, "auth.json"))
-        File.symlink(File.join(File.dirname(@auth_file), "auth.lock"), File.join(home, "auth.lock"))
-      else
-        File.write(File.join(home, "auth.json"), JSON.generate(OPENAI_API_KEY: @api_key), perm: 0o600)
-      end
-      with_executor(environment) do |argv, env: {}|
-        config = <<~TOML
-          include_local = false
-          default = "task"
-          [[environments]]
-          id = "task"
-          program = #{JSON.generate(argv.first)}
-          args = #{JSON.generate(argv.drop(1))}
-        TOML
-        File.write(File.join(home, "environments.toml"), config, perm: 0o600)
-        RPCSession.open(%w[codex app-server -c cli_auth_credentials_store="file" --listen stdio://], cwd:,
-                        env: env.merge("CODEX_HOME" => home, "CODEX_EXEC_SERVER_URL" => nil, "OPENAI_API_KEY" => nil)) do |client|
-          Timeout.timeout(remaining, Lemans::InfrastructureError, "codex: initialization timed out") do
-            client.request("initialize", clientInfo: { name: "lemans", version: Lemans::VERSION },
-                                         capabilities: { experimentalApi: true })
-            client.notify("initialized")
-          end
-          run_turn(task, client, home:, cwd:, transport: argv.first, history:, remaining:)
+      reported_id = events.find { it["type"] == "thread.started" }&.fetch("thread_id")
+      terminal = events.reverse_each.find { %w[turn.completed turn.failed].include?(it["type"]) }
+      status = terminal&.fetch("type")&.delete_prefix("turn.")
+      id = prior&.fetch("thread_id") || reported_id
+      timed_out = finished.exit_code == 124 || (finished.exit_code == 137 && remaining.positive? && finished.duration >= remaining)
+      rollouts = Rollout.collect(environment, id)
+      unless timed_out
+        if !finished.success? || !id || reported_id != id || status != "completed"
+          diagnostic = terminal&.dig("error", "message") || events.reverse_each.find { it["type"] == "error" }&.fetch("message")
+          diagnostic ||= environment.exec("tail -c 2000 #{STATE}/stderr").output
+          error = "codex: #{diagnostic} (exit #{finished.exit_code})"
+        elsif prior && (response_ids(rollouts[id]) - response_ids(prior.fetch("rollouts")[id])).empty?
+          error = "codex: no new recorded usage for the recovered turn"
         end
       end
+      prices = prior ? prior.fetch("pricing").dup : {}
+      models = rollouts.values.flatten(1).filter_map { it.dig("payload", "model") if it["type"] == "turn_context" }
+      (models | [ model.split("#", 2).first ]).each { |m| prices[m] = model_price(m) unless prices.key?(m) }
+      result = {
+        "thread_id" => id, "version" => @version, "adapter_version" => Lemans::VERSION, "model" => model,
+        "instruction" => prior ? prior.fetch("instruction") : task.instruction, "status" => status,
+        "timing" => { "executor_elapsed_seconds" => elapsed + finished.duration }, "exit_code" => finished.exit_code,
+        "rollouts" => rollouts, "pricing" => prices.compact
+      }.compact
+      response_for(result, timed_out:, error:)
     end
   end
 
   private
 
+  def with_home(task, environment)
+    environment.exec!("mkdir -m 700 #{STATE}")
+    begin
+      environment.exec!(<<~SH, env: { "CODEX_HOME" => STATE })
+        set -e
+        #{PATH}
+        mkdir #{STATE}/sessions
+        cat > #{STATE}/config.toml <<'TOML'
+        #{settings.chomp}
+        TOML
+        cd #{Shellwords.escape(task.environment.workdir)}
+        codex sandbox --permission-profile task -- sh -c 'test -w . && ! test -r #{STATE}/config.toml'
+      SH
+      Tempfile.create("lemans-codex-auth") do |file|
+        file.write(JSON.generate(@auth))
+        file.flush
+        environment.upload(file.path, "#{STATE}/auth.json")
+      end
+      yield
+    ensure
+      environment.exec!("rm -rf -- #{STATE}")
+    end
+  end
+
+  def command_for(task, id)
+    name, effort = model.split("#", 2)
+    argv = %w[codex exec --strict-config --json --skip-git-repo-check] + [ "--model", name ]
+    argv += [ "-c", "model_reasoning_effort=#{JSON.generate(effort)}" ] if effort
+    if id
+      argv += [ "resume", "--", id, "Continue the interrupted task in the new sandbox. The saved workspace patch has been applied. " \
+                                    "Check what is present and recreate any missing local state you need." ]
+    else
+      argv += [ "--", task.instruction ]
+    end
+    "#{PATH}; cd #{Shellwords.escape(task.environment.workdir)} && exec #{argv.shelljoin} </dev/null 2>#{STATE}/stderr"
+  end
+
+  def settings
+    policy = profile.environment.network
+    hosts = policy.public? ? [ "*" ] : Array(policy.hosts)
+    <<~TOML
+      cli_auth_credentials_store = "file"
+      approval_policy = "never"
+      default_permissions = "task"
+      [permissions.task]
+      extends = ":workspace"
+      [permissions.task.filesystem]
+      "#{STATE}" = "deny"
+      [permissions.task.network]
+      enabled = true
+      allow_local_binding = true
+      [permissions.task.network.domains]
+      #{hosts.map { |host| "#{JSON.generate(host)} = \"allow\"" }.join("\n")}
+    TOML
+  end
+
+  def response_ids(records)
+    Array(records).filter_map { it.dig("payload", "response_id") if it["type"] == "token_usage_record" }
+  end
+
   def validate_profile
-    raise Lemans::ConfigError, "#{name} does not support #{placement} placement" unless placement == "host"
+    raise Lemans::ConfigError, "codex requires executor placement" unless placement == "executor"
+
+    @auth = credentials
+    host = @auth["OPENAI_API_KEY"] ? "api.openai.com" : "chatgpt.com"
+    policy = profile.environment.network
+    unless policy.public? || policy.domains.include?(host)
+      raise Lemans::ConfigError, "codex: the agent network must reach #{host}"
+    end
 
     limits = []
     limits << "agent.step_limit" if profile.step_limit&.positive?
@@ -105,111 +151,27 @@ class CodexAgent < Lemans::Agent
     warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
   end
 
-  def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  def credentials
+    path = File.expand_path(ENV["LEMANS_CODEX_AUTH_FILE"] || File.join(ENV.fetch("CODEX_HOME", "~/.codex"), "auth.json"))
+    if File.file?(path)
+      auth = JSON.parse(File.read(path))
+      return auth unless auth["tokens"]
 
-  def with_executor(environment, &block)
-    command = [ @executor, "--listen", "stdio" ]
-    return environment.with_stdio_command(*command, &block) if environment.respond_to?(:with_stdio_command)
-
-    case environment
-    when Lemans::Environments::Docker
-      yield [ "docker", *environment.exec_argv(*command, interactive: true) ]
-    when Lemans::Environments::Daytona
-      sandbox = environment.sandbox
-      access = sandbox.create_ssh_access((timeout / 60.0).ceil + 5)
-      begin
-        executable, *args = Shellwords.split(access.ssh_command)
-        raise Lemans::InfrastructureError, "daytona: expected an ssh command" unless executable == "ssh"
-
-        yield [ "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
-                *args, command.shelljoin ]
-      ensure
-        begin
-          sandbox.revoke_ssh_access(access.token)
-        rescue *Lemans::Environments::Daytona::Retries::SDK_ERRORS
-          warn "lemans: could not revoke the temporary Daytona SSH token before sandbox teardown"
-        end
-      end
+      tokens = auth.fetch("tokens").slice("access_token", "id_token", "account_id")
+      { "auth_mode" => "chatgptAuthTokens", "tokens" => tokens.merge("refresh_token" => ""), "last_refresh" => auth["last_refresh"] }.compact
+    elsif !ENV["OPENAI_API_KEY"].to_s.strip.empty?
+      { "OPENAI_API_KEY" => ENV["OPENAI_API_KEY"] }
     else
-      raise Lemans::ConfigError, "#{NAME}: requires Docker, Daytona, or a backend with a stdio transport"
+      raise Lemans::ConfigError, "codex: provide a file-backed Codex login at #{path} or export OPENAI_API_KEY"
     end
-  end
-
-  def run_turn(task, client, home:, cwd:, transport:, history:, remaining:)
-    name, effort = model.to_s.split("#", 2)
-    rpc_usage = history&.fetch("rpc_usage", nil)
-    terminal = nil
-    session_id = history&.fetch("thread_id")
-    error = nil
-    timed_out = false
-    elapsed = nil
-    started = monotonic
-    begin
-      Timeout.timeout(remaining) do
-        settings = { cwd:, approvalPolicy: "never", sandbox: "danger-full-access", model: name, config: { model_reasoning_effort: effort }.compact }
-        environments = [ { environmentId: "task", cwd: task.environment.workdir } ]
-        if history
-          client.request("thread/resume", **settings, threadId: session_id, excludeTurns: true)
-          prompt = "Continue the interrupted task in the new sandbox. The saved workspace patch has been applied. " \
-                   "Check what is present and recreate any missing local state you need."
-        else
-          thread = client.request("thread/start", **settings, environments:)
-          session_id = thread.fetch("thread").fetch("id")
-          prompt = task.instruction
-        end
-        turn = client.request("turn/start", threadId: session_id, environments:, input: [ { type: "text", text: prompt } ])
-        turn_id = turn.fetch("turn").fetch("id")
-        loop do
-          message = client.read
-          next unless message.dig("params", "threadId") == session_id
-
-          if message["method"] == "thread/tokenUsage/updated" && message.dig("params", "turnId") == turn_id
-            rpc_usage = message.dig("params", "tokenUsage", "total")
-          end
-          if message["method"] == "turn/completed" && message.dig("params", "turn", "id") == turn_id
-            terminal = message.dig("params", "turn")
-            break
-          end
-        end
-      end
-      elapsed = monotonic - started
-    rescue Timeout::Error
-      timed_out = true
-    rescue Lemans::InfrastructureError => e
-      error = e.message
-    ensure
-      client.close
-    end
-    elapsed ||= monotonic - started
-    error ||= terminal&.dig("error", "message") || "turn did not complete" unless timed_out || terminal&.fetch("status") == "completed"
-    rollouts = Rollout.collect(home, session_id)
-    if history && terminal&.fetch("status") == "completed"
-      recorded = rollouts.fetch(session_id, []).any? { it["type"] == "token_usage_record" && it.dig("payload", "turn_id") == terminal.fetch("id") }
-      error = "missing host-recorded usage for recovered turn" unless recorded
-    end
-    prices = history ? history.fetch("pricing").dup : {}
-    models = [ name ] | rollout_models(rollouts)
-    models -= [ name ] | rollout_models(history.fetch("rollouts")) if history
-    models.each { |id| prices[id] = model_price(id) }
-    elapsed += history.dig("timing", "host_elapsed_seconds") if history
-    timing = { transport:, host_elapsed_seconds: elapsed, codex_turn_seconds: terminal&.fetch("durationMs", nil)&.fdiv(1000) }.compact
-    result = {
-      "thread_id" => session_id, "version" => @version, "adapter_version" => Lemans::VERSION, "model" => model,
-      "instruction" => history ? history.fetch("instruction") : task.instruction, "status" => terminal&.fetch("status"), "timing" => timing,
-      "rollouts" => rollouts, "pricing" => prices.compact, "rpc_usage" => rpc_usage
-    }.compact
-    response_for(result, timed_out:, error:)
-  end
-
-  def rollout_models(rollouts)
-    rollouts.values.flat_map { |records| records.filter_map { it.dig("payload", "model") if it["type"] == "turn_context" } }
+  rescue JSON::ParserError, Errno::EACCES
+    raise Lemans::ConfigError, "codex: could not read the login file at #{path}"
   end
 
   def response_for(result, timed_out:, error: nil)
     trajectory = Trajectory.new(result)
     usage = trajectory.usage
-    error ||= "missing host-recorded usage or trajectory" unless timed_out || usage
+    error ||= "missing recorded usage or trajectory" unless timed_out || usage
     outcome = Lemans::Result::Outcome.new(timed_out ? :agent_timeout : :completed) unless error
     result["outcome"] = error ? "agent_error" : outcome.status.to_s
     result["error"] = error if error
@@ -236,7 +198,6 @@ class CodexAgent < Lemans::Agent
   end
 end
 
-require_relative "codex/rpc_session"
 require_relative "codex/rollout"
 require_relative "codex/trajectory"
 

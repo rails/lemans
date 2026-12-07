@@ -1,21 +1,34 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "open3"
 require_relative "../codex"
 
 class CodexAgentTest < Minitest::Test
   include BenchFixture
 
-  def test_rpc_preserves_notifications_before_reply_and_reports_disconnects
-    input = StringIO.new
-    notification = { "method" => "turn/completed", "params" => {} }
-    lines = [ notification, { id: 1, result: { ok: true } } ].map { JSON.generate(it) }
-    rpc = CodexAgent::RPCSession.new(input, StringIO.new(lines.join("\n")))
+  class TestCodexEnvironment < TestEnvironment
+    attr_accessor :turn
 
-    assert_equal({ "ok" => true }, rpc.request("turn/start", {}))
-    assert_equal notification, rpc.read
-    assert_equal "turn/start", JSON.parse(input.string)["method"]
-    assert_raises(Lemans::InfrastructureError) { rpc.read }
+    def upload(local, remote)
+      super
+      files[remote] = File.read(local)
+    end
+
+    def exec(command, timeout: nil, env: {})
+      case command
+      when /&& exec codex exec /
+        events, status = turn.call(command, timeout, env)
+        ExecResult.new(command:, output: events.map { JSON.generate(it) }.join("\n"), exit_code: status, duration: 2.5)
+      when /\Afind .*sessions -type f/
+        paths = files.keys.grep(/\.jsonl\z/)
+        ExecResult.new(command:, output: paths.join("\0"), exit_code: 0, duration: 0)
+      when "rm -rf -- #{CodexAgent::STATE}"
+        files.delete_if { |path, _| path.start_with?("#{CodexAgent::STATE}/") }
+        super
+      else super
+      end
+    end
   end
 
   def test_unsupported_profile_settings
@@ -24,158 +37,127 @@ class CodexAgentTest < Minitest::Test
     assert_equal CodexAgent, Lemans::Agents.lookup("codex")
     assert_predicate CodexAgent, :recoverable?
 
-    profile.placement = "executor"
+    profile.placement = "host"
     error = assert_raises(Lemans::ConfigError) { Lemans::Agents.build("codex", profile:, model: profile.model) }
-    assert_equal "codex does not support executor placement", error.message
+    assert_equal "codex requires executor placement", error.message
 
     profile.placement = nil
     _, warning = capture_io { build_agent(profile, credentials) }
-    assert_equal "The codex plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
+    assert_equal "codex plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
 
     profile.max_output_tokens = 32
     profile.cost_limit = 1
     _, warning = capture_io { build_agent(profile, credentials) }
-    assert_equal "The codex plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
+    assert_equal "codex plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
 
     profile.step_limit = profile.exec_timeout = profile.max_output_tokens = 0
     profile.cost_limit = nil
-    assert_silent { build_agent(profile, credentials) }
+    assert_silent { assert_equal "executor", build_agent(profile, credentials).placement }
+    profile.placement = "executor"
+    assert_equal "executor", build_agent(profile, credentials).placement
+    profile.environment.network = Lemans::Config::NetworkPolicy.new("none")
+    assert_equal "codex: the agent network must reach api.openai.com", assert_raises(Lemans::ConfigError) { build_agent(profile, credentials) }.message
   end
 
-  def test_codex_placement
-    data = { task: "hello-world", agent: "codex", model: "m/model-a" }
+  def test_recorded_placement
+    data = { task: "hello-world", agent: "codex", model: "test-model" }
 
-    assert_equal "executor", Lemans::Result.from_json(data).placement
-    assert_equal "host", Lemans::Result.from_json(data.merge(placement: "host")).placement
+    %w[host executor].each do |placement|
+      assert_equal placement, Lemans::Result.from_json(data.merge(placement:)).placement
+    end
   end
 
-  def test_install_exec_server
+  def test_install_cli
     profile = Lemans::Config::Agent.new("codex", "test-model")
-    profile.step_limit = profile.exec_timeout = 0
-    agent = build_agent(profile, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
-    sandbox = TestEnvironment.new
-    asset = "codex-exec-server-x86_64-unknown-linux-musl"
-    host_version = [ "codex-cli 1.2.3", Open3.capture2e("true").last ]
-
+    agent = build_agent(profile)
     Dir.mktmpdir do |dir|
       home = Pathname(dir)
       shell = lambda do |command, **|
-        script = <<~SH
-          uname() { echo x86_64; }
-          curl() { echo "$2" >> "$HOME/requests"; tar -czf - -C "$HOME" #{asset}; }
+        spec = <<~SH
+          curl() {
+            test "$2" = https://chatgpt.com/codex/install.sh || exit 1
+            cat "$HOME/installer"
+          }
           #{command}
         SH
-        out, err, status = Open3.capture3({ "HOME" => dir, "PATH" => "/usr/bin:/bin", "BASH_ENV" => "/dev/null" }, "bash", "-c", script)
-        Lemans::Environment::ExecResult.new(command:, output: out + err, exit_code: status.exitstatus, duration: 0)
+        output, status = Open3.capture2e({ "HOME" => dir, "PATH" => "/usr/bin:/bin", "BASH_ENV" => "/dev/null" }, "bash", "-c", spec)
+        Lemans::Environment::ExecResult.new(command:, output:, exit_code: status.exitstatus, duration: 0)
       end
-      Open3.stub(:capture2e, host_version) do
-        sandbox.stub(:exec, shell) do
-          assert_raises(Lemans::InfrastructureError) { agent.install(nil, sandbox) }
-          installed = home.join(".local/bin/codex-exec-server")
-          refute_path_exists installed
-
-          home.join(asset).write("#!/bin/sh\necho codex-exec-server 1.2.3\n")
-          agent.install(nil, sandbox)
-          assert_predicate installed, :executable?
-          assert_equal [ "https://github.com/openai/codex/releases/download/rust-v1.2.3/#{asset}.tar.gz" ] * 2, home.join("requests").read.lines(chomp: true)
-          home.join("requests").unlink
-          agent.install(nil, sandbox)
-          refute_path_exists home.join("requests")
-
-          installed.write("#!/bin/sh\necho codex-exec-server 1.2.2\n")
-          error = assert_raises(Lemans::ConfigError) { agent.install(nil, sandbox) }
-          assert_equal "codex: executor 1.2.2 does not match host 1.2.3", error.message
-        end
+      sandbox = TestEnvironment.new
+      sandbox.stub(:exec, shell) do
+        assert_raises(Lemans::InfrastructureError) { agent.install(nil, sandbox) }
+        home.join("installer").write(<<~SH)
+          mkdir -p "$HOME/.local/bin"
+          echo '#!/bin/sh' > "$HOME/.local/bin/codex"
+          echo 'echo codex-cli 1.2.3' >> "$HOME/.local/bin/codex"
+          chmod +x "$HOME/.local/bin/codex"
+        SH
+        agent.install(nil, sandbox)
+        home.join("installer").unlink
+        agent.install(nil, sandbox)
+        assert_predicate home.join(".local/bin/codex"), :executable?
       end
     end
   end
 
-  def test_shared_host_login
-    profile = load_config.agent
-    profile.cost_limit = nil
+  def test_login_snapshot
+    profile = Lemans::Config::Agent.new("codex", "m")
+    environment = TestCodexEnvironment.new
     Dir.mktmpdir do |dir|
-      auth = Pathname(dir).join("host-auth.json")
-      credentials = { "LEMANS_CODEX_AUTH_FILE" => auth.to_s }
+      path = Pathname(dir).join("auth.json")
+      credentials = { "LEMANS_CODEX_AUTH_FILE" => path.to_s }
       error = assert_raises(Lemans::ConfigError) { build_agent(profile, credentials) }
       assert_includes error.message, "export OPENAI_API_KEY"
 
-      auth.write(JSON.generate(tokens: { access_token: "old", refresh_token: "refresh" }))
+      original = JSON.generate(tokens: { access_token: "access", refresh_token: "refresh" })
+      path.write(original)
       agent = build_agent(profile, credentials.merge("OPENAI_API_KEY" => "unused-api-key"))
-      open = lambda do |_argv, cwd:, env:|
-        home = Pathname(env.fetch("CODEX_HOME"))
-        assert_nil env.fetch("OPENAI_API_KEY")
-        assert_equal "host-only", env.fetch("UKC_TOKEN")
-        refute_includes home.join("environments.toml").read, "host-only"
-        assert_equal auth.realpath, home.join("auth.json").realpath
-        assert_equal auth.dirname.join("auth.lock"), home.join("auth.lock").readlink
-        auth.sub_ext(".new").write(JSON.generate(tokens: { access_token: "new", refresh_token: "rotated" }))
-        File.rename(auth.sub_ext(".new"), auth)
-        assert_equal "rotated", JSON.parse(home.join("auth.json").read).dig("tokens", "refresh_token")
+      environment.turn = lambda do |command, _, env|
+        auth = JSON.parse(environment.files.fetch("#{CodexAgent::STATE}/auth.json"))
+        assert_equal "chatgptAuthTokens", auth["auth_mode"]
+        assert_equal({ "access_token" => "access", "refresh_token" => "" }, auth.fetch("tokens"))
+        assert_equal({ "CODEX_HOME" => CodexAgent::STATE }, env)
+        refute_includes command, "access"
+        [ [ { type: "turn.failed", error: { message: "provider unavailable" } } ], 1 ]
       end
-      environment = TestEnvironment.new
-      environment.define_singleton_method(:with_stdio_command) do |*command, &block|
-        block.call([ "executor", *command ], env: { "UKC_TOKEN" => "host-only" })
-      end
-      CodexAgent::RPCSession.stub(:open, open) { agent.run(nil, environment) }
-      assert_path_exists auth
+      response = agent.run(load_task, environment)
+      assert_includes response.error, "provider unavailable"
+      assert_equal original, path.read
+      assert_empty environment.files
+      refute_includes response.raw_result, "refresh"
     end
   end
 
-  def test_completed_turn_survives_latency_probe_failure
+  def test_executor_trial
     config = load_config
-    agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
+    config.agent.environment.network = Lemans::Config::NetworkPolicy.new
+    agent = build_agent(config.agent)
     task = load_task(config)
-    incoming = [
-      { id: 1, result: {} }, { id: 2, result: { thread: { id: "thread" } } },
-      { method: "turn/completed", params: { threadId: "thread", turn: { id: "turn", status: "completed", durationMs: 1200 } } },
-      { id: 3, result: { turn: { id: "turn" } } }
-    ]
     store = TestStore.new
-    environment = TestEnvironment.new(fails: /\Atrue\z/, on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
-    trial = Lemans::Trial.new(task, agent:, environment:, store:)
-    home = nil
-    open = lambda do |_argv, cwd:, env:, &block|
-      assert_equal :agent, trial.result.phases.last.name
-      refute_predicate trial.result.phases.last, :finished?
-      home = Pathname(env.fetch("CODEX_HOME"))
-      assert_equal({ "OPENAI_API_KEY" => "example-key" }, JSON.parse(home.join("auth.json").read))
-      assert_equal 0o600, home.join("auth.json").stat.mode & 0o777
-      assert_nil env.fetch("OPENAI_API_KEY")
-      assert_includes home.join("environments.toml").read, "include_local = false"
-      assert_empty Dir.children(cwd)
-      home.join("sessions").mkpath
-      write_rollouts(home.join("sessions"), task.instruction)
-      input = StringIO.new
-      rpc = CodexAgent::RPCSession.new(input, StringIO.new(incoming.map { JSON.generate(it) }.join("\n")))
-      response = block.call(rpc)
-      assert_predicate input, :closed?
-      requests = input.string.lines.map { JSON.parse(it) }
-      assert_equal %w[initialize initialized thread/start turn/start], requests.map { it["method"] }
-      assert_equal [ { "environmentId" => "task", "cwd" => task.environment.workdir } ],
-                   requests.find { it["method"] == "thread/start" }.dig("params", "environments")
-      response
+    environment = TestCodexEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
+    environment.turn = lambda do |command, timeout, env|
+      assert_equal config.agent.timeout, timeout
+      assert_equal({ "CODEX_HOME" => CodexAgent::STATE }, env)
+      assert_equal({ "OPENAI_API_KEY" => "example-key" }, JSON.parse(environment.files.fetch("#{CodexAgent::STATE}/auth.json")))
+      config_command = environment.commands.find { it.include?("config.toml") }
+      assert_includes config_command, %("#{CodexAgent::STATE}" = "deny")
+      assert_includes command, "cd #{task.environment.workdir}"
+      assert_includes Shellwords.split(command), task.instruction
+      write_rollouts(environment, task.instruction)
+      [ [ { type: "thread.started", thread_id: "thread" }, { type: "turn.completed" } ], 0 ]
     end
-    executor = ->(_environment, &block) { block.call(%w[docker exec -i test codex-exec-server --listen stdio]) }
-    result = CodexAgent::RPCSession.stub(:open, open) do
-      agent.stub(:with_executor, executor) do
-        agent.stub(:install, nil) { trial.run }
-      end
-    end
+    result = Lemans::Trial.new(task, agent:, environment:, store:).run
 
     assert_equal :completed, result.status, result.detail
-    refute_path_exists home
-    assert_equal 1, environment.commands.count("true")
-    assert_equal "codex", result.agent
-    assert_equal "host", result.placement
-    assert_equal "codex", JSON.parse(store.read_artifact(result, "trajectory.json")).dig("agent", "name")
+    assert_equal "executor", result.placement
     assert_nil result.executor_latency
     assert_equal 50, result.usage.input_tokens
     assert_equal 3, result.usage.steps
-    refute_includes store.artifacts(result), "codex.jsonl"
     raw = JSON.parse(store.read_artifact(result, "agent.result.json"))
     assert_equal %w[child grandchild thread], raw.fetch("rollouts").keys.sort
     assert_equal 50, raw.dig("usage", "input_tokens")
-    assert_equal 1.2, raw.dig("timing", "codex_turn_seconds")
+    assert_equal 2.5, raw.dig("timing", "executor_elapsed_seconds")
+    refute_includes raw.to_json, "example-key"
 
     replay = CodexAgent::Trajectory.new(raw)
     atif = JSON.parse(store.read_artifact(result, "trajectory.json"))
@@ -201,10 +183,37 @@ class CodexAgentTest < Minitest::Test
     assert_equal "grandchild", child.dig("subagent_trajectories", 0, "trajectory_id")
   end
 
+  def test_interrupted_turn
+    profile = Lemans::Config::Agent.new("codex", "test-model#low")
+    profile.timeout = 2
+    agent = build_agent(profile)
+    sandbox = TestCodexEnvironment.new
+    status = 124
+    sandbox.turn = lambda do |command, remaining, _env|
+      assert_equal profile.timeout, remaining
+      argv = Shellwords.split(command)
+      assert_equal "test-model", argv.fetch(argv.index("--model") + 1)
+      assert_includes argv, 'model_reasoning_effort="low"'
+      write_rollouts(sandbox, "task")
+      [ [ { type: "thread.started", thread_id: "thread" } ], status ]
+    end
+
+    [ 124, 137 ].each do |exit_code|
+      status = exit_code
+      response = agent.run(load_task, sandbox)
+      assert_equal :agent_timeout, response.outcome.status
+      assert_equal 50, response.usage.input_tokens
+      assert_equal exit_code, response.trajectory.to_atif.dig(:extra, :exit_code)
+    end
+    profile.timeout = 0
+    assert_includes agent.run(load_task, sandbox).error, "exit 137"
+  end
+
   def test_native_recovery
     config = load_config
+    config.agent.environment.network = Lemans::Config::NetworkPolicy.new
     config.agent.timeout = 60
-    agent = build_agent(config.agent, "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused")
+    agent = build_agent(config.agent)
     task = load_task(config)
     root, child = Array.new(2) { SecureRandom.uuid }
     meta = lambda do |id, source|
@@ -225,30 +234,17 @@ class CodexAgentTest < Minitest::Test
       }
     }
     record_usage = true
-    open = lambda do |_argv, cwd:, env:, &block|
-      home = env.fetch("CODEX_HOME")
-      assert_equal JSON.parse(JSON.generate(prior[:rollouts])), CodexAgent::Rollout.collect(home, root)
-      path = File.join(home, "sessions/2026/01/02/rollout-2026-01-02T03-04-05-#{root}.jsonl")
-      File.open(path, "a") { it.puts JSON.generate(usage.call("second", 5, 17, "new")) } if record_usage
-      input = StringIO.new
-      replies = [ { id: 1, result: {} }, { id: 2, result: { thread: { id: root } } }, { id: 3, result: { turn: { id: "new" } } },
-                  { method: "turn/completed", params: { threadId: root, turn: { id: "old", status: "interrupted" } } },
-                  { method: "turn/completed", params: { threadId: root, turn: { id: "new", status: "completed" } } } ]
-      response = block.call(CodexAgent::RPCSession.new(input, StringIO.new(replies.map { JSON.generate(it) }.join("\n"))))
-      requests = input.string.lines.map { JSON.parse(it) }
-      assert_equal %w[initialize initialized thread/resume turn/start], requests.map { it["method"] }
-      assert_equal root, requests[2].dig("params", "threadId")
-      assert_equal cwd, requests[2].dig("params", "cwd")
-      assert_equal [ { "environmentId" => "task", "cwd" => task.environment.workdir } ], requests[3].dig("params", "environments")
-      assert_includes requests[3].dig("params", "input", 0, "text"), "new sandbox"
-      response
+    sandbox = TestCodexEnvironment.new
+    sandbox.turn = lambda do |command, remaining, env|
+      assert_equal 50, remaining
+      assert_includes Shellwords.split(command), root
+      assert_includes command, "resume --"
+      assert_equal JSON.parse(JSON.generate(prior[:rollouts])), CodexAgent::Rollout.collect(sandbox, root)
+      path = File.join(env.fetch("CODEX_HOME"), "sessions/2026/01/02/rollout-2026-01-02T03-04-05-#{root}.jsonl")
+      sandbox.files[path] += JSON.generate(usage.call("second", 5, 17, "new")) if record_usage
+      [ [ { type: "thread.started", thread_id: root }, { type: "turn.completed" } ], 0 ]
     end
-    executor = ->(_environment, &block) { block.call([ "docker" ]) }
-    recover = lambda do
-      CodexAgent::RPCSession.stub(:open, open) do
-        agent.stub(:with_executor, executor) { agent.run(task, nil, history: JSON.generate(prior)) }
-      end
-    end
+    recover = -> { agent.run(task, sandbox, history: JSON.generate(prior)) }
     response = recover.call
     assert_equal :completed, response.outcome.status
     assert_equal 20, response.usage.input_tokens
@@ -257,11 +253,11 @@ class CodexAgentTest < Minitest::Test
     assert_equal "saved", response.usage.cost_source.registry
     saved = JSON.parse(response.raw_result)
     assert_equal root, saved.fetch("thread_id")
-    assert_operator saved.dig("timing", "host_elapsed_seconds"), :>=, 10.0
+    assert_equal 12.5, saved.dig("timing", "executor_elapsed_seconds")
     assert_equal response.usage, CodexAgent::Trajectory.new(saved).usage
 
     record_usage = false
-    assert_equal "missing host-recorded usage for recovered turn", recover.call.error
+    assert_equal "codex: no new recorded usage for the recovered turn", recover.call.error
     config.agent.timeout = 10
     expired = agent.run(task, nil, history: response.raw_result)
     assert_equal :agent_timeout, expired.outcome.status
@@ -272,32 +268,29 @@ class CodexAgentTest < Minitest::Test
   end
 
   def test_incomplete_thread_usage
-    Dir.mktmpdir do |dir|
-      sessions = Pathname(dir).join("sessions")
-      sessions.mkpath
-      write_rollouts(sessions, "task")
-      rollouts = CodexAgent::Rollout.collect(dir, "thread")
-      raw = { "thread_id" => "thread", "model" => "m", "instruction" => "task", "pricing" => {}, "rollouts" => rollouts }
-      rollouts.fetch("grandchild").reject! { it["type"] == "token_usage_record" }
-      replay = CodexAgent::Trajectory.new(raw)
-      assert_nil replay.usage
-      assert_nil replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
-      assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
+    sandbox = TestCodexEnvironment.new
+    write_rollouts(sandbox, "task")
+    rollouts = CodexAgent::Rollout.collect(sandbox, "thread")
+    raw = { "thread_id" => "thread", "model" => "m", "instruction" => "task", "pricing" => {}, "rollouts" => rollouts }
+    rollouts.fetch("grandchild").reject! { it["type"] == "token_usage_record" }
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_nil replay.usage
+    assert_nil replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
+    assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
 
-      # A legacy token_count supplies cumulative tokens, but has no response ID.
-      tokens = { "input_tokens" => 3, "cached_input_tokens" => 2, "output_tokens" => 4 }
-      rollouts.fetch("grandchild") << { "type" => "event_msg", "payload" => { "type" => "token_count",
-        "info" => { "total_token_usage" => tokens, "last_token_usage" => tokens } } }
-      replay = CodexAgent::Trajectory.new(raw)
-      assert_equal 50, replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
-      assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
-      assert_nil replay.usage
+    # A legacy token_count supplies cumulative tokens, but has no response ID.
+    tokens = { "input_tokens" => 3, "cached_input_tokens" => 2, "output_tokens" => 4 }
+    rollouts.fetch("grandchild") << { "type" => "event_msg", "payload" => { "type" => "token_count",
+      "info" => { "total_token_usage" => tokens, "last_token_usage" => tokens } } }
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_equal 50, replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
+    assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
+    assert_nil replay.usage
 
-      rollouts.delete("child")
-      replay = CodexAgent::Trajectory.new(raw)
-      assert_equal [ "child" ], replay.to_atif.dig(:extra, :missing_subagents)
-      assert_nil replay.usage
-    end
+    rollouts.delete("child")
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_equal [ "child" ], replay.to_atif.dig(:extra, :missing_subagents)
+    assert_nil replay.usage
   end
 
   def test_code_mode_spawn
@@ -322,32 +315,29 @@ class CodexAgentTest < Minitest::Test
   end
 
   def test_replay_uses_recorded_model_prices
-    Dir.mktmpdir do |dir|
-      sessions = Pathname(dir).join("sessions")
-      sessions.mkpath
-      write_rollouts(sessions, "task")
-      prices = [ "parent-model", "child-model" ].zip([ 1.0, 2.0 ]).to_h do |id, rate|
-        [ id, { "input" => rate, "output" => 3.0, "cache_read" => 0.5, "cache_write" => rate,
-                "priced_as" => "openai/#{id}", "registry" => "fixture" } ]
-      end
-      raw = { "thread_id" => "thread", "model" => "parent-model", "pricing" => prices, "rollouts" => CodexAgent::Rollout.collect(dir, "thread") }
-      replay = CodexAgent::Trajectory.new(raw)
-      # 38 uncached parent tokens, 6 uncached child tokens, 6 cache reads and 12 output tokens.
-      assert_in_delta 0.000089, replay.usage.cost_usd, 1e-12
-      assert_equal "fixture", replay.usage.cost_source.registry
-      assert_in_delta 0.000051, replay.to_atif.dig(:steps, 1, :metrics, :cost_usd), 1e-12
-      prices.delete("child-model")
-      replay = CodexAgent::Trajectory.new(raw)
-      assert_nil replay.usage.cost_usd
-      assert_equal 50, replay.usage.input_tokens
+    sandbox = TestCodexEnvironment.new
+    write_rollouts(sandbox, "task")
+    prices = [ "parent-model", "child-model" ].zip([ 1.0, 2.0 ]).to_h do |id, rate|
+      [ id, { "input" => rate, "output" => 3.0, "cache_read" => 0.5, "cache_write" => rate,
+              "priced_as" => "openai/#{id}", "registry" => "fixture" } ]
     end
+    raw = { "thread_id" => "thread", "model" => "parent-model", "pricing" => prices, "rollouts" => CodexAgent::Rollout.collect(sandbox, "thread") }
+    replay = CodexAgent::Trajectory.new(raw)
+    # 38 uncached parent tokens, 6 uncached child tokens, 6 cache reads and 12 output tokens.
+    assert_in_delta 0.000089, replay.usage.cost_usd, 1e-12
+    assert_equal "fixture", replay.usage.cost_source.registry
+    assert_in_delta 0.000051, replay.to_atif.dig(:steps, 1, :metrics, :cost_usd), 1e-12
+    prices.delete("child-model")
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_nil replay.usage.cost_usd
+    assert_equal 50, replay.usage.input_tokens
   end
 
   private
 
-  def write_rollouts(dir, instruction)
+  def write_rollouts(sandbox, instruction)
     write = lambda do |id, records|
-      dir.join("rollout-#{id}.jsonl").write(records.each_with_index.map { |r, i| JSON.generate(r.merge(ordinal: i)) }.join("\n"))
+      sandbox.files["#{CodexAgent::STATE}/sessions/rollout-#{id}.jsonl"] = records.each_with_index.map { |r, i| JSON.generate(r.merge(ordinal: i)) }.join("\n")
     end
     meta = lambda do |id, parent = nil, boundary = nil|
       source = parent ? { subagent: { thread_spawn: { parent_thread_id: parent, agent_path: "/#{id}" } } } : "exec"
@@ -376,7 +366,7 @@ class CodexAgentTest < Minitest::Test
     write.call("unrelated", [ meta.call("unrelated"), usage.call("unrelated", 900) ])
   end
 
-  def build_agent(profile, credentials)
+  def build_agent(profile, credentials = { "OPENAI_API_KEY" => "example-key", "LEMANS_CODEX_AUTH_FILE" => "/unused" })
     ENV.stub(:[], credentials.method(:[])) { CodexAgent.new(profile:, model: profile.model) }
   end
 end

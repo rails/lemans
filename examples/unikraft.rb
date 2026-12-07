@@ -100,14 +100,6 @@ class UnikraftEnvironment < Lemans::Environment
 
   def switch_network_policy!(policy) = @network = policy
 
-  def with_stdio_command(*command)
-    unless system("unikraft", "version", out: File::NULL, err: File::NULL)
-      raise Lemans::ConfigError, "unikraft: install the unikraft CLI on the host for streaming commands"
-    end
-
-    yield [ "unikraft", "instance", "exec", "-T", @instance.uuid, "--", *command ], env: cli_env.merge("UKC_METRO" => @instance.metro)
-  end
-
   def stop
     return unless @name
 

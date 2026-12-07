@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "fileutils"
 require "set"
 require "time"
 
@@ -14,39 +13,51 @@ class CodexAgent::Rollout
     source.dig("subagent", "thread_spawn") if source.is_a?(Hash) && source["subagent"].is_a?(Hash)
   end
 
-  def self.restore(home, history)
+  def self.recover(history)
     result = JSON.parse(history)
     rollouts = result["rollouts"] if result.is_a?(Hash)
     unless rollouts.is_a?(Hash) && rollouts.key?(result["thread_id"])
       raise Lemans::ConfigError, "codex: agent.result.json has no saved root rollout to recover"
     end
 
-    rollouts.each do |id, records|
+    result
+  rescue JSON::ParserError => e
+    raise Lemans::ConfigError, "codex: invalid recovery history: #{e.message}"
+  end
+
+  def self.restore(environment, result)
+    result.fetch("rollouts").each do |id, records|
       meta = metadata(records)
       unless meta["id"] == id && id.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i)
         raise Lemans::ConfigError, "codex: invalid thread ID in saved rollout"
       end
       time = Time.iso8601(meta.fetch("timestamp")).utc
-      dir = File.join(home, "sessions", time.strftime("%Y/%m/%d"))
-      FileUtils.mkdir_p(dir)
+      dir = File.join(CodexAgent::STATE, "sessions", time.strftime("%Y/%m/%d"))
       path = File.join(dir, "rollout-#{time.strftime("%Y-%m-%dT%H-%M-%S")}-#{id}.jsonl")
-      File.open(path, "w", 0o600) { |file| records.each { file.puts(JSON.generate(it)) } }
+      Tempfile.create("lemans-codex-rollout") do |file|
+        records.each { file.puts(JSON.generate(it)) }
+        file.flush
+        environment.upload(file.path, path)
+      end
     end
-    result
   rescue JSON::ParserError, KeyError, ArgumentError => e
     raise Lemans::ConfigError, "codex: invalid recovery history: #{e.message}"
   end
 
-  def self.collect(home, root_id)
+  def self.collect(environment, root_id)
     return {} unless root_id
 
     files = {}
     children = Hash.new { |hash, parent| hash[parent] = [] }
-    Dir[File.join(home, "sessions", "**", "*.jsonl")].each do |path|
-      records = File.foreach(path).filter_map do |line|
-        JSON.parse(line)
-      rescue JSON::ParserError
-        nil # A terminated process can leave its last line incomplete.
+    listing = environment.exec!("find #{CodexAgent::STATE}/sessions -type f -name '*.jsonl' -print0")
+    listing.output.split("\0").sort.each do |path|
+      records = Tempfile.create("lemans-codex-rollout") do |file|
+        environment.download(path, file.path)
+        File.foreach(file.path).filter_map do |line|
+          JSON.parse(line)
+        rescue JSON::ParserError
+          nil # A terminated process can leave its last line incomplete.
+        end
       end
       meta = metadata(records)
       id = meta["id"] || (root_id if File.basename(path).end_with?("-#{root_id}.jsonl"))

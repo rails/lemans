@@ -25,7 +25,7 @@ class CodexAgent::Trajectory
 
   def to_atif
     outcome = @result["outcome"]
-    exit_code = { "completed" => 0, "agent_timeout" => 124, "agent_error" => 1 }[outcome]
+    exit_code = @result["exit_code"] || { "completed" => 0, "agent_timeout" => 124, "agent_error" => 1 }[outcome]
     extra = { codex_thread_id: @root_id, status: outcome == "completed" ? "turn.completed" : "incomplete",
               turn_status: @result["status"], outcome:, exit_code:, error: @result["error"] }.compact
     @document.merge(session_id:, extra: @document.fetch(:extra, {}).merge(extra),
