@@ -13,11 +13,7 @@ class AntigravityTest < Minitest::Test
     @profile = Lemans::Config::Agent.new("antigravity", "gemini#high")
     @profile.step_limit = @profile.exec_timeout = 0
     @profile.timeout = 90
-    ENV.stub(:fetch, ->(key, default) { key == "LEMANS_ANTIGRAVITY_AUTH_FILE" ? "/does-not-exist" : default }) do
-      ENV.stub(:[], ->(key) { "test-key" if key == "GEMINI_API_KEY" }) do
-        @agent = Lemans::Agents.build("antigravity", profile: @profile)
-      end
-    end
+    @agent = build_agent("/does-not-exist")
     @task = load_task
   end
 
@@ -52,6 +48,8 @@ class AntigravityTest < Minitest::Test
     assert_equal [ "/app", "denied" ], steps[1].dig(:observation, :results).map { it[:content] }
     assert_equal [ 19, 3, 5, 2 ], trajectory.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps)
     assert_in_delta 57 / 1_000_000.0, trajectory.usage.estimated_cost_usd, 1e-12
+    assert_nil trajectory.usage.billed_cost_usd
+    assert_equal trajectory.usage.estimated_cost_usd, trajectory.to_atif.dig(:final_metrics, :total_cost_usd)
   end
 
   def test_long_context_prices_each_call
@@ -59,7 +57,7 @@ class AntigravityTest < Minitest::Test
     calls = [ 60, 110 ].map.with_index do |count, index|
       { "type" => "PLANNER_RESPONSE", "step_index" => index, "input_tokens" => count, "cache_read_tokens" => 0, "output_tokens" => 5, "thinking_tokens" => 2 }
     end
-    raw = checkpoint.merge("transcript" => calls, "pricing" => { "gemini" => rates })
+    raw = checkpoint.merge("transcript" => calls, "pricing" => { "gemini" => rates }, "billed_cost_usd" => 0.0)
     trajectory = AntigravityAgent::Trajectory.new(raw)
 
     assert_in_delta (60 + 110 * 3 + 10 * 2) / 1_000_000.0, trajectory.usage.estimated_cost_usd, 1e-12
@@ -164,6 +162,17 @@ class AntigravityTest < Minitest::Test
           assert_equal 7, raw.dig("timing", "executor_elapsed_seconds")
           assert_equal [ 12, 3, 2 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
           assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
+          assert_nil raw.fetch("billed_cost_usd")
+
+          Tempfile.create("agy-oauth") do |file|
+            subscription = build_agent(file.path)
+            subscription.install(@task, env)
+            run = subscription.stub(:model_price, { "input" => 1, "output" => 2 }) { subscription.run(@task, env) }
+            assert_equal :completed, run.outcome.status
+            evidence = JSON.parse(run.raw_result)
+            assert_equal [ 0.0, 0.000011 ], evidence.fetch_values("billed_cost_usd", "estimated_cost_usd")
+            assert_equal run.usage, AntigravityAgent::Trajectory.new(evidence).usage
+          end
 
           receipt = events.pop
           [ 124, 137 ].each do |code|
@@ -211,20 +220,28 @@ class AntigravityTest < Minitest::Test
         { "type" => "GENERIC", "step_index" => 2, "content" => JSON.generate("conversationId" => id) } ]
     end
     inner = checkpoint.slice("database", "transcript").merge("transcript" => [ turn ])
-    raw = checkpoint.merge("transcript" => delegate.call(child),
+    raw = checkpoint.merge("transcript" => delegate.call(child), "billed_cost_usd" => 0.0,
+                           "pricing" => { "gemini" => { "input" => 1, "output" => 2, "cached" => 0.5 } },
                            "subagents" => { child => inner.merge("transcript" => delegate.call(grandchild)), grandchild => inner })
     trajectory = AntigravityAgent::Trajectory.new(raw)
     atif = trajectory.to_atif
 
     assert_empty ATIFSchema.errors(atif)
     assert_equal [ 36, 9, 6, 3 ], trajectory.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps)
+    assert_equal 0.0, atif.dig(:final_metrics, :total_cost_usd)
+    assert_in_delta 0.000051, atif.dig(:final_metrics, :extra, :estimated_cost_usd), 1e-12
+    assert_equal 0.0, atif.dig(:steps, 0, :metrics, :cost_usd)
+    assert_in_delta 0.000017, atif.dig(:steps, 0, :metrics, :extra, :estimated_cost_usd), 1e-12
+    assert_equal 0.0, atif.dig(:subagent_trajectories, 0, :final_metrics, :total_cost_usd)
     assert_equal 3, atif.dig(:final_metrics, :total_steps)
     assert_equal child, atif.dig(:steps, 0, :observation, :results, 0, :subagent_trajectory_ref, 0, :trajectory_id)
     env = TestEnvironment.new
     AntigravityAgent::Session.new(env).prepare(nil, {}, prior: AntigravityAgent::Session.recover(JSON.generate(raw)))
     [ ID, child, grandchild ].each { |id| assert_includes env.uploads.map(&:last), "#{AntigravityAgent::Session::CONFIG}/conversations/#{id}.db" }
     raw.fetch("subagents").delete(grandchild)
-    assert AntigravityAgent::Trajectory.new(raw).usage.to_h.values.all?(&:nil?)
+    missing = AntigravityAgent::Trajectory.new(raw).usage
+    assert_equal 0.0, missing.billed_cost_usd
+    assert missing.to_h.except(:billed_cost_usd).values.all?(&:nil?)
   end
 
   def test_exhausted_recovery
@@ -238,6 +255,12 @@ class AntigravityTest < Minitest::Test
   end
 
   private
+
+  def build_agent(auth_file)
+    ENV.stub(:fetch, ->(key, default) { key == "LEMANS_ANTIGRAVITY_AUTH_FILE" ? auth_file : default }) do
+      ENV.stub(:[], ->(key) { "test-key" if key == "GEMINI_API_KEY" }) { Lemans::Agents.build("antigravity", profile: @profile) }
+    end
+  end
 
   def checkpoint
     { "conversation_id" => ID, "database" => Base64.strict_encode64("SQLite format 3\0"), "model" => "gemini#high",

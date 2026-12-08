@@ -78,11 +78,15 @@ class ClaudeCodeAgent < Lemans::Agent
       prior.restore(environment, PROJECTS)
     end
     command = command_for(task, id, resume: !!prior)
-    finished = environment.exec("{ #{command}; } 2> #{STDERR_PATH}", timeout: remaining, env: claude_env)
+    env = claude_env
+    finished = environment.exec("{ #{command}; } 2> #{STDERR_PATH}", timeout: remaining, env:)
     report = parse_record(finished.output)
     report = nil unless report && report["type"] == "result"
     files = session_files(environment, id)
     raw = (report || {}).merge("session_id" => id, "requested_model" => model.to_s, "exit_code" => finished.exit_code, "session_files" => files)
+    if env["ANTHROPIC_API_KEY"].to_s.empty? && !env["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty?
+      raw["billed_cost_usd"] = prior ? prior.usage.billed_cost_usd : 0.0
+    end
     raw["timing"] = { "executor_elapsed_seconds" => prior&.elapsed.to_f + finished.duration }
     if prior
       raw["recovery_cost"] = prior.cost_baseline(raw)
@@ -104,7 +108,7 @@ class ClaudeCodeAgent < Lemans::Agent
       error = "claude-code: no native session transcript for #{id}"
     elsif prior && report["subtype"] == "success" && (report["session_id"] != id || new_responses.empty?)
       error = "claude-code: no new assistant response in the recovered session"
-    elsif prior && report["subtype"] == "success" && trajectory.steps.none? { it[:metrics] && new_responses.include?(it.dig(:extra, :message_id)) }
+    elsif prior && report["subtype"] == "success" && !trajectory.measured_response?(new_responses)
       error = "claude-code: no recorded usage for the recovered response"
     else
       status = OUTCOMES.fetch(report["subtype"])

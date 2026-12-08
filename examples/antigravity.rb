@@ -81,6 +81,7 @@ class AntigravityAgent < Lemans::Agent
     end
     raw.merge!("version" => @version, "model" => model, "exit_code" => finished.exit_code,
       "streams" => [ *prior&.fetch("streams", []), events ], "timing" => { "executor_elapsed_seconds" => elapsed + finished.duration })
+    raw["billed_cost_usd"] = prior ? prior["billed_cost_usd"] : 0.0 unless @api_key
     prices = prior ? prior.fetch("pricing").dup : {}
     conversations = [ raw, *raw.fetch("subagents", {}).values ]
     models = conversations.flat_map { |c| c.fetch("transcript").filter_map { it["model"] } } | [ model.split("#", 2).first ]

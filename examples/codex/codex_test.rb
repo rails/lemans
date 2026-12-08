@@ -122,7 +122,10 @@ class CodexAgentTest < Minitest::Test
       response = agent.run(load_task, environment)
       assert_includes response.error, "provider unavailable"
       assert_equal :agent_error, response.outcome.status
-      assert response.usage.to_h.values.all?(&:nil?)
+      assert_equal 0.0, response.usage.billed_cost_usd
+      assert response.usage.to_h.except(:billed_cost_usd).values.all?(&:nil?)
+      assert_equal [ 0.0, nil ], JSON.parse(response.raw_result).fetch_values("billed_cost_usd", "estimated_cost_usd")
+      assert_equal 0.0, response.trajectory.to_atif.dig(:final_metrics, :total_cost_usd)
       assert_equal original, path.read
       assert_empty environment.files
       refute_includes response.raw_result, "refresh"
@@ -157,6 +160,8 @@ class CodexAgentTest < Minitest::Test
     raw = JSON.parse(store.read_artifact(result, "agent.result.json"))
     assert_equal %w[child grandchild thread], raw.fetch("rollouts").keys.sort
     assert_equal 50, raw.dig("usage", "input_tokens")
+    assert_nil raw.fetch("billed_cost_usd")
+    assert_equal raw.fetch("usage").fetch_values("billed_cost_usd", "estimated_cost_usd"), raw.fetch_values("billed_cost_usd", "estimated_cost_usd")
     assert_equal 2.5, raw.dig("timing", "executor_elapsed_seconds")
     refute_includes raw.to_json, "example-key"
 
@@ -345,6 +350,17 @@ class CodexAgentTest < Minitest::Test
     # 38 uncached parent tokens, 6 uncached child tokens, 6 cache reads and 12 output tokens.
     assert_in_delta 0.000089, replay.usage.estimated_cost_usd, 1e-12
     assert_in_delta 0.000051, replay.to_atif.dig(:steps, 1, :metrics, :cost_usd), 1e-12
+    raw["billed_cost_usd"] = 0.0
+    replay = CodexAgent::Trajectory.new(raw)
+    atif = replay.to_atif
+    assert_equal 0.0, replay.usage.billed_cost_usd
+    assert_in_delta 0.000089, replay.usage.estimated_cost_usd, 1e-12
+    assert_equal 0.0, atif.dig(:final_metrics, :total_cost_usd)
+    assert_in_delta 0.000089, atif.dig(:final_metrics, :extra, :estimated_cost_usd), 1e-12
+    assert_equal 0.0, atif.dig(:steps, 1, :metrics, :cost_usd)
+    assert_in_delta 0.000051, atif.dig(:steps, 1, :metrics, :extra, :estimated_cost_usd), 1e-12
+    assert_equal 0.0, atif.dig(:subagent_trajectories, 0, :final_metrics, :total_cost_usd)
+    assert_empty ATIFSchema.errors(atif)
     prices.delete("child-model")
     replay = CodexAgent::Trajectory.new(raw)
     assert_nil replay.usage.estimated_cost_usd

@@ -54,6 +54,34 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal @profile.model, @agent.model
   end
 
+  def test_subscription_and_api_key_costs
+    @environment.sessions["-app/SESSION.jsonl"] = JSON.generate(assistant("one"))
+    rates = { "input" => 1, "output" => 2 }
+    credentials = { "CLAUDE_CODE_OAUTH_TOKEN" => "test-oauth" }
+    @agent.stub(:model_price, rates) do
+      response = ENV.stub(:slice, credentials) { @agent.run(@task, @environment) }
+      raw = JSON.parse(response.raw_result)
+      replay = ClaudeCodeAgent::Trajectory.new(raw)
+      atif = replay.to_atif
+
+      assert_equal [ 0.0, 0.01 ], raw.fetch_values("billed_cost_usd", "estimated_cost_usd")
+      assert_equal response.usage, replay.usage
+      assert_equal 0.0, atif.dig(:final_metrics, :total_cost_usd)
+      assert_equal 0.01, atif.dig(:final_metrics, :extra, :estimated_cost_usd)
+      assert_equal "claude_code_estimate", atif.dig(:final_metrics, :extra, :estimated_cost_source)
+      refute atif.dig(:final_metrics, :extra, :cost_from_cli_result)
+      assert_equal 0.0, atif.dig(:steps, 0, :metrics, :cost_usd)
+      assert_in_delta 0.000002, atif.dig(:steps, 0, :metrics, :extra, :estimated_cost_usd), 1e-12
+      assert_empty ATIFSchema.errors(atif)
+
+      credentials["ANTHROPIC_API_KEY"] = "test-key"
+      api_run = ENV.stub(:slice, credentials) { @agent.run(@task, @environment) }
+      assert_nil api_run.usage.billed_cost_usd
+      assert_equal 0.01, api_run.trajectory.to_atif.dig(:final_metrics, :total_cost_usd)
+      assert api_run.trajectory.to_atif.dig(:final_metrics, :extra, :cost_from_cli_result)
+    end
+  end
+
   def test_native_limits
     @profile.step_limit = 3
     @profile.max_output_tokens = 4096
@@ -87,7 +115,7 @@ class ClaudeCodeTest < Minitest::Test
     restarted.report = { type: "result", subtype: "success", total_cost_usd: 0.4, num_turns: 1 }
     restarted.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("second")) }
     restarted.duration = 7
-    response = @agent.run(@task, restarted, history: JSON.generate(previous))
+    response = ENV.stub(:slice, { "CLAUDE_CODE_OAUTH_TOKEN" => "test-oauth" }) { @agent.run(@task, restarted, history: JSON.generate(previous)) }
     response.trajectory.session_id = "restarted-trial"
     raw = JSON.parse(response.raw_result)
     args = restarted.args
@@ -108,6 +136,7 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal previous["pricing"], raw["pricing"]
     assert_equal 17, raw.dig("timing", "executor_elapsed_seconds")
     assert_equal [ 3, 3, 0.4 ], response.usage.to_h.values_at(:steps, :output_tokens, :estimated_cost_usd)
+    assert_nil response.usage.billed_cost_usd
     replay = ClaudeCodeAgent::Trajectory.new(raw)
     assert_equal response.usage, replay.usage
     assert_equal response.trajectory.to_atif, replay.to_atif
@@ -193,8 +222,11 @@ class ClaudeCodeTest < Minitest::Test
     record = assistant("missing-usage")
     record[:message].delete(:usage)
     fresh.sessions = { "-app/SESSION.jsonl" => JSON.generate(record) }
-    response = @agent.run(@task, fresh, history: JSON.generate(prior))
+    prior["billed_cost_usd"] = 0.0
+    response = ENV.stub(:slice, { "CLAUDE_CODE_OAUTH_TOKEN" => "test-oauth" }) { @agent.run(@task, fresh, history: JSON.generate(prior)) }
     assert_includes response.error, "no recorded usage"
+    missing_usage = response.trajectory.steps.find { it.dig(:extra, :message_id) == "missing-usage" }
+    assert_equal({ cost_usd: 0.0 }, missing_usage.fetch(:metrics))
   end
 
   def test_session_isolation_and_recording
@@ -351,7 +383,8 @@ class ClaudeCodeTest < Minitest::Test
       { "type" => "assistant", "message" => { "model" => "m", "id" => input.to_s, "usage" => { "input_tokens" => input, "cache_read_input_tokens" => 0, "cache_creation_input_tokens" => 0, "output_tokens" => 5 } } }
     end
     receipt = { "inputTokens" => 170, "outputTokens" => 10, "cacheReadInputTokens" => 0, "cacheCreationInputTokens" => 0, "costBasis" => "managed" }
-    raw = { "session_files" => { "root.jsonl" => calls }, "modelUsage" => { "m" => receipt }, "pricing" => { "m" => rates }, "total_cost_usd" => 0.0 }
+    raw = { "session_files" => { "root.jsonl" => calls }, "modelUsage" => { "m" => receipt }, "pricing" => { "m" => rates },
+            "total_cost_usd" => 0.0, "billed_cost_usd" => 0.0 }
 
     assert_in_delta (60 + 110 * 3 + 10 * 2) / 1_000_000.0, ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd, 1e-12
     calls.pop

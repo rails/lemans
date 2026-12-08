@@ -21,15 +21,15 @@ class CodexAgent::Trajectory
     extra = { codex_thread_id: @root_id, status: outcome == "completed" ? "turn.completed" : "incomplete",
               turn_status: @result["status"], outcome:, exit_code:, error: @result["error"] }.compact
     @document.merge(session_id:, extra: @document.fetch(:extra, {}).merge(extra),
-                    notes: "Steps count model calls across this thread and its subagents. Costs use the recorded API list prices.").compact
+                    notes: "Steps count model calls across this thread and its subagents. Estimates use the recorded API list prices.").compact
   end
 
   def usage
     metrics = @document.fetch(:final_metrics)
-    input, output, cached, cost = metrics.values_at(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens, :total_cost_usd)
+    input, output, cached = metrics.values_at(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens)
     calls = metrics.dig(:extra, :model_calls)
     Lemans::Result::Usage.new(input_tokens: input, output_tokens: output, cached_tokens: cached, steps: calls,
-                              estimated_cost_usd: cost, billed_cost_usd: nil)
+                              estimated_cost_usd: metrics.dig(:extra, :estimated_cost_usd), billed_cost_usd: @result["billed_cost_usd"])
   end
 
   private
@@ -37,12 +37,13 @@ class CodexAgent::Trajectory
   def build(id)
     root = id == @root_id
     records = @result.fetch("rollouts").fetch(id, [])
-    rollout = CodexAgent::Rollout.new(records, id:, prices: @prices, model: (@result.fetch("model").split("#", 2).first if root),
+    billed_call_cost_usd = 0.0 if @result["billed_cost_usd"] == 0
+    rollout = CodexAgent::Rollout.new(records, id:, prices: @prices, billed_call_cost_usd:, model: (@result.fetch("model").split("#", 2).first if root),
                                       instruction: (@result["instruction"] if root), fallback_usage: (fallback_usage if root))
     tokens = rollout.totals
     totals = {
       total_prompt_tokens: tokens&.fetch("input_tokens", nil), total_completion_tokens: tokens&.fetch("output_tokens", nil),
-      total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), total_cost_usd: rollout.cost(tokens),
+      total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), estimated_cost_usd: rollout.cost(tokens),
       total_reasoning_tokens: tokens&.fetch("reasoning_output_tokens", nil),
       total_cache_write_tokens: tokens&.fetch("cache_write_input_tokens", nil)
     }
@@ -67,9 +68,11 @@ class CodexAgent::Trajectory
       totals.transform_values! { nil }
       calls = nil
     end
-    extra = totals.slice(:total_reasoning_tokens, :total_cache_write_tokens).compact
+    extra = totals.slice(:total_reasoning_tokens, :total_cache_write_tokens, :estimated_cost_usd).compact
     extra[:model_calls] = calls.size if calls
-    metrics = totals.except(:total_reasoning_tokens, :total_cache_write_tokens).merge(total_steps: calls&.size, extra:).compact
+    billed_cost_usd = root ? @result["billed_cost_usd"] : billed_call_cost_usd
+    metrics = totals.slice(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens)
+                    .merge(total_steps: calls&.size, total_cost_usd: billed_cost_usd || totals[:estimated_cost_usd], extra:).compact
     identity = rollout.metadata.merge(rollout.spawn || {}).slice("agent_path", "agent_nickname", "agent_role")
     identity["adapter_version"] = @result["adapter_version"]
     document = {

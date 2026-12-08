@@ -8,6 +8,7 @@ class ClaudeCodeAgent::Trajectory
 
   def initialize(result)
     @result = result
+    @billed_call_cost_usd = 0.0 if result["billed_cost_usd"] == 0
     @session_id = result["atif_session_id"] || result["session_id"]
     @steps = []
     @messages = {}
@@ -61,11 +62,13 @@ class ClaudeCodeAgent::Trajectory
     @steps.filter_map { it.dig(:extra, :message_id) if it[:llm_call_count].to_i.positive? && !it.dig(:extra, :is_sidechain) }
   end
 
+  def measured_response?(ids) = ids.any? { @usage_by_message.key?(it) }
+
   def usage
     totals = final_metrics
     Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens], output_tokens: totals[:total_completion_tokens],
                               cached_tokens: totals[:total_cached_tokens], steps: totals[:total_steps],
-                              estimated_cost_usd: totals[:total_cost_usd], billed_cost_usd: nil)
+                              estimated_cost_usd: totals.dig(:extra, :estimated_cost_usd), billed_cost_usd: @result["billed_cost_usd"])
   end
 
   private
@@ -85,6 +88,7 @@ class ClaudeCodeAgent::Trajectory
       turn = step(event, "agent")
       turn[:model_name] = message["model"] || @model
       turn[:llm_call_count] = turn[:model_name] == "<synthetic>" ? 0 : 1
+      turn[:metrics] = { cost_usd: @billed_call_cost_usd } if @billed_call_cost_usd && turn[:llm_call_count].positive?
       turn[:extra].merge!({ message_id: id, cwd: event["cwd"], request_id: event["requestId"] }.compact)
       @messages[id] = turn if id
     end
@@ -186,14 +190,17 @@ class ClaudeCodeAgent::Trajectory
   def metrics(usage, model)
     input, output = usage.values_at("input_tokens", "output_tokens")
     cached, written = usage.values_at("cache_read_input_tokens", "cache_creation_input_tokens")
-    cost = if [ nil, "standard" ].include?(usage["speed"]) && [ nil, "standard" ].include?(usage["service_tier"]) &&
-              usage.dig("server_tool_use", "web_search_requests").to_i.zero?
-      estimate(model, input, output, cached, written, usage.dig("cache_creation", "ephemeral_1h_input_tokens"))
+    if [ nil, "standard" ].include?(usage["speed"]) && [ nil, "standard" ].include?(usage["service_tier"]) &&
+       usage.dig("server_tool_use", "web_search_requests").to_i.zero?
+      estimated_cost_usd = estimate(model, input, output, cached, written, usage.dig("cache_creation", "ephemeral_1h_input_tokens"))
     end
     extra = usage.except("input_tokens", "output_tokens")
-    extra["estimated_cost_source"] = "model_registry" if cost
+    if estimated_cost_usd
+      extra[:estimated_cost_usd] = estimated_cost_usd
+      extra["estimated_cost_source"] = "model_registry"
+    end
     { prompt_tokens: (input + cached + written if input && cached && written), completion_tokens: output,
-      cached_tokens: cached, cost_usd: cost, extra: }.compact
+      cached_tokens: cached, cost_usd: @billed_call_cost_usd || estimated_cost_usd, extra: }.compact
   end
 
   def estimate(model, input, output, cached, written, hour)
@@ -263,11 +270,12 @@ class ClaudeCodeAgent::Trajectory
 
     calls = new_calls(recovery).select { it[:model_name] == model }
     metrics = calls.filter_map { it[:metrics] }
-    return unless calls.any? && calls.size == metrics.size && metrics.all? { it[:cost_usd] }
+    estimates = metrics.map { it.dig(:extra, :estimated_cost_usd) }
+    return unless calls.any? && calls.size == metrics.size && estimates.all?
     return unless metrics.sum { it[:prompt_tokens] } == prompt && metrics.sum { it[:completion_tokens] } == output &&
       metrics.sum { it[:cached_tokens] } == cached && metrics.sum { it[:extra]["cache_creation_input_tokens"].to_i } == written
 
-    metrics.sum { it[:cost_usd] }
+    estimates.sum
   end
 
   def total_cost
@@ -283,7 +291,7 @@ class ClaudeCodeAgent::Trajectory
       costs = [ @result["total_cost_usd"] - recovery&.fetch("checkpoint_usd").to_f ]
       source = :claude_code
     else
-      costs = new_calls(recovery).map { it.dig(:metrics, :cost_usd) }
+      costs = new_calls(recovery).map { it.dig(:metrics, :extra, :estimated_cost_usd) }
     end
     return if (costs.empty? && !recovery) || costs.any?(&:nil?)
 
@@ -309,15 +317,17 @@ class ClaudeCodeAgent::Trajectory
         end
       end
       cost = total_cost unless @missing_children && @result.fetch("modelUsage", {}).empty?
-      extra = {}
+      extra = { estimated_cost_usd: cost }.compact
       %w[cache_creation_input_tokens cache_read_input_tokens].each do |key|
         values = recorded.map { it.dig(:extra, key) }
         extra["total_#{key}"] = values.sum if complete && values.all?
       end
-      tiers = recorded.filter_map { it[:extra]["service_tier"] }.uniq.sort
+      tiers = recorded.filter_map { it.dig(:extra, "service_tier") }.uniq.sort
       extra[:service_tiers] = tiers unless tiers.empty?
       extra[:estimated_cost_source] = @estimated_cost_source == :claude_code ? "claude_code_estimate" : @estimated_cost_source.to_s if @estimated_cost_source
-      extra[:cost_from_cli_result] = true if @estimated_cost_source == :claude_code && cost == @result["total_cost_usd"]
+      if @result["billed_cost_usd"].nil? && @estimated_cost_source == :claude_code && cost == @result["total_cost_usd"]
+        extra[:cost_from_cli_result] = true
+      end
       receipt = receipt_tokens.to_h
       reasoning = recorded.map { it.dig(:extra, "output_tokens_details", "thinking_tokens") }
       extra[:total_reasoning_tokens] = reasoning.sum if complete && reasoning.all?
@@ -326,7 +336,7 @@ class ClaudeCodeAgent::Trajectory
       extra["total_cache_read_input_tokens"] = receipt["cached_tokens"] if receipt["cached_tokens"]
       { total_steps: (calls if calls.positive? && !@missing_children), total_prompt_tokens: receipt["input_tokens"] || totals[:prompt_tokens],
         total_completion_tokens: receipt["output_tokens"] || totals[:completion_tokens],
-        total_cached_tokens: receipt["cached_tokens"] || totals[:cached_tokens], total_cost_usd: cost, extra: }.compact
+        total_cached_tokens: receipt["cached_tokens"] || totals[:cached_tokens], total_cost_usd: @result["billed_cost_usd"] || cost, extra: }.compact
     end
   end
 end

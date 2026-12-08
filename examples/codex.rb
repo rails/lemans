@@ -83,6 +83,7 @@ class CodexAgent < Lemans::Agent
         "turn_usage" => (terminal&.fetch("usage", nil) unless prior), "rollouts" => rollouts,
         "pricing" => prices.compact, "pricing_unit" => "USD per million tokens"
       }.compact
+      result["billed_cost_usd"] = prior ? prior["billed_cost_usd"] : 0.0 if @auth["auth_mode"] == "chatgptAuthTokens"
       response_for(result, error:)
     end
   end
@@ -176,6 +177,8 @@ class CodexAgent < Lemans::Agent
     result["outcome"] = outcome.status.to_s
     result["error"] = error if error
     result["usage"] = usage.as_json
+    result["estimated_cost_usd"] = usage.estimated_cost_usd
+    result["billed_cost_usd"] = usage.billed_cost_usd
     Response.new(outcome:, error:, usage:, trajectory:, raw_result: result)
   end
 

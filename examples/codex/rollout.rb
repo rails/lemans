@@ -79,11 +79,12 @@ class CodexAgent::Rollout
 
   attr_reader :steps, :spawn, :model, :metadata
 
-  def initialize(records, id:, model:, prices:, instruction: nil, fallback_usage: nil)
+  def initialize(records, id:, model:, prices:, instruction: nil, fallback_usage: nil, billed_call_cost_usd: nil)
     @metadata = self.class.metadata(records)
     @spawn = self.class.spawn(@metadata)
     @model = model
     @prices = prices
+    @billed_call_cost_usd = billed_call_cost_usd
     @steps = []
     @calls = {}
     @spawns = {}
@@ -205,6 +206,7 @@ class CodexAgent::Rollout
   def agent_step(timestamp)
     @step ||= begin
       step = { source: "agent", message: "", model_name: @model, timestamp: }.compact
+      step[:metrics] = { cost_usd: @billed_call_cost_usd } if @billed_call_cost_usd
       @steps << step
       step
     end
@@ -215,9 +217,11 @@ class CodexAgent::Rollout
     step[:llm_call_count] = 1
     step[:extra] = { response_id: id } if id
     if usage
+      estimated_cost_usd = price(@model, usage)
       step[:metrics] = { prompt_tokens: usage["input_tokens"], completion_tokens: usage["output_tokens"],
-                         cached_tokens: usage["cached_input_tokens"], cost_usd: price(@model, usage) }.compact
+                         cached_tokens: usage["cached_input_tokens"], cost_usd: @billed_call_cost_usd || estimated_cost_usd }.compact
       detail = usage.slice("reasoning_output_tokens", "cache_write_input_tokens")
+      detail[:estimated_cost_usd] = estimated_cost_usd if estimated_cost_usd
       step[:metrics][:extra] = detail unless detail.empty?
     end
     @step = nil
