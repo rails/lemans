@@ -23,7 +23,7 @@ Gem::Specification.new do |spec|
     "rubygems_mfa_required" => "true"
   }
 
-  spec.files = Dir["lib/**/*", "exe/lemans", "exe/lemans-remote", "exe/lemans-viewer", "CHANGELOG.md", "LICENSE.txt", "README.md"]
+  spec.files = Dir["lib/**/*", "exe/lemans", "exe/lemans-remote", "exe/lemans-viewer", "lemans.gemspec", "CHANGELOG.md", "LICENSE.txt", "README.md"]
   spec.require_paths = [ "lib" ]
 
   spec.bindir = "exe"

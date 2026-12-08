@@ -7,8 +7,7 @@
 #
 # Usage:
 #
-#   Build the orchestrator snapshot once (reused until the lemans version
-#   or the --cpus/--memory/--disk shape changes):
+#   Build the orchestrator image once per region and version of the local code:
 #
 #     exe/lemans-remote provision
 #
@@ -49,7 +48,7 @@
 #     exe/lemans-remote drop-orphans [--min-age 10m]
 #     exe/lemans-remote clobber RUN_ID ... | --all | --stopped
 #     exe/lemans-remote snapshots
-#     exe/lemans-remote deprovision [--name SNAPSHOT]
+#     exe/lemans-remote deprovision [--name IMAGE]
 #
 #   Credentials come from the host ENV: DAYTONA_API_KEY (or DAYTONA_TOKEN), every
 #   provider key RubyLLM reads (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ...),
@@ -60,8 +59,9 @@ lib_path = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(lib_path) unless $LOAD_PATH.include?(lib_path)
 
 require "lemans"
-require "daytona"
 require "digest"
+require "faraday"
+require "faraday/multipart"
 require "fileutils"
 require "json"
 require "open3"
@@ -73,7 +73,6 @@ require "thor"
 require "time"
 require "timeout"
 require "tmpdir"
-require "openssl"
 
 module LemansRemote # :nodoc: all
   LABEL = "lemans-remote"
@@ -82,12 +81,11 @@ module LemansRemote # :nodoc: all
   STARTED_AT_LABEL = "lemans-remote/started-at"
   HELPER_LABEL = "lemans-remote-helper"
 
-  REAP_MINUTES = 1440
-
+  ROOT = File.expand_path("..", __dir__)
   BASE_IMAGE = "ruby:3.4-slim"
   SETUP_COMMANDS = [
-    "apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates libcurl4 && rm -rf /var/lib/apt/lists/*",
-    "gem install lemans --version #{Lemans::VERSION}",
+    "apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*",
+    "gem install --no-document /tmp/lemans.gem && rm /tmp/lemans.gem",
     "lemans version"
   ].freeze
 
@@ -103,26 +101,72 @@ module LemansRemote # :nodoc: all
   REMOTE_REQUIRES_DIR = "/tmp/lemans-remote-requires"
 
   ENV_ALLOWLIST = (RubyLLM::Provider.providers.values.flat_map(&:configuration_requirements).map { it.to_s.upcase } +
-                   %w[LEMANS_PROVIDER_ORDER OPENROUTER_PROVIDER_ORDER]).uniq.freeze
+                   %w[LEMANS_PROVIDER_ORDER OPENROUTER_PROVIDER_ORDER DAYTONA_API_KEY DAYTONA_TOKEN DAYTONA_TARGET
+                      DAYTONA_JWT_TOKEN DAYTONA_PROJECT_ID DAYTONA_ORGANIZATION_ID DAYTONA_V2_API_URL]).uniq.freeze
 
-  Backend = Lemans::Environments::Daytona
+  Daytona = Lemans::Environments::Daytona
 
-  def self.client = Backend.client
+  def self.client = Daytona.client
 
   def self.remote_require(path) = "#{REMOTE_REQUIRES_DIR}/#{File.basename(path)}"
 
   def self.require_args(paths) = paths.flat_map { [ "--require", remote_require(it) ] }
 
+  def self.search(collection, **filters)
+    results = []
+    cursor = nil
+    loop do
+      page = client.request(:get, "#{collection}/search", params: filters.merge(cursor:).compact).body
+      results.concat(page.fetch(collection))
+      cursor = page["next_cursor"]
+      break unless cursor
+    end
+    results
+  end
+
+  class Sandbox
+    attr_reader :id, :state, :labels
+
+    def initialize(resource)
+      @id = resource.fetch("id")
+      @state = resource["status"]
+      @labels = resource.fetch("labels", {})
+      @toolbox = LemansRemote.client.toolbox(resource) if resource["toolbox_proxy_url"]
+    end
+
+    def exec(command:, timeout:)
+      @shell ||= Daytona::Shell.new(@toolbox)
+      @shell.exec(command, timeout:)
+    end
+
+    def launch(command, env:)
+      # Omitting waitMs detaches. Passing zero waits for the process to exit.
+      @toolbox.request(:post, "processes",
+                       body: { kind: "exec", argv: [ "bash", "-c", command ], env:, stdin: "closed" })
+    end
+
+    def upload(io, path)
+      file = Faraday::Multipart::FilePart.new(io, "application/octet-stream", File.basename(path))
+      @toolbox.request(:post, "files/upload", params: { path:, atomic: true }, body: { file: }, timeout: Daytona::TRANSFER_TIMEOUT)
+    end
+
+    def download(remote, local)
+      File.open(local, "wb") do |file|
+        @toolbox.request(:get, "files/download", params: { path: remote }, timeout: Daytona::TRANSFER_TIMEOUT, replay: false) do |req|
+          req.options.on_data = ->(chunk, _, env) { file.write(chunk) if env.success? }
+        end
+      end
+    end
+
+    def delete
+      LemansRemote.client.request(:delete, "sandboxes/#{id}", replay: true)
+    rescue Daytona::Client::Error => e
+      raise unless e.status == 404
+    end
+  end
+
   class Provisioner
-    include Backend::Retries
-
-    POLL_INTERVAL_SEC = 2
     BUILD_TIMEOUT_SEC = 900
-
-    FAILED_STATES = [
-      DaytonaApiClient::SnapshotState::ERROR,
-      DaytonaApiClient::SnapshotState::BUILD_FAILED
-    ].freeze
 
     def initialize(cpus:, memory_gb:, disk_gb:)
       @cpus = cpus
@@ -132,26 +176,61 @@ module LemansRemote # :nodoc: all
 
     def name
       @name ||= begin
-        recipe = [ BASE_IMAGE, *SETUP_COMMANDS, @cpus, @memory_gb, @disk_gb ].join("\n")
+        runtime = Lemans::Config::TreeDigest.call(File.join(ROOT, "lib"))
+        files = %w[lemans.gemspec exe/lemans exe/lemans-remote exe/lemans-viewer]
+        recipe = [ runtime, client.region, *files.map { |path| Digest::SHA256.file(File.join(ROOT, path)).hexdigest } ].join("\n")
         "lemans-remote-#{Lemans::VERSION.tr(".", "-")}-#{Digest::SHA256.hexdigest(recipe)[0, 12]}"
       end
     end
 
-    def provisioned? = !find.nil?
+    def provisioned? = find&.fetch("status") == "ready"
 
     def call(force: false, logger: nil)
-      existing = find
-      existing = discard(existing) if existing && (force || FAILED_STATES.include?(existing.state))
-      existing ? await_ready(existing) : build(logger)
+      Timeout.timeout(BUILD_TIMEOUT_SEC, RuntimeError, "image #{name} did not build within #{BUILD_TIMEOUT_SEC}s") do
+        image = find
+        if image && (force || image["status"] == "failed")
+          client.request(:delete, "images/#{image.fetch('id')}")
+          image = nil
+        end
+        image ||= build(logger)
+        client.wait_for("images/#{image.fetch('id')}", status: "ready", pending: %w[pending building])
+      end
       name
     end
 
     def drop(target = name) # rubocop:disable Naming/PredicateMethod
-      existing = find(target)
-      return false unless existing
+      image = find(target)
+      return false unless image
 
-      discard(existing, target)
+      client.request(:delete, "images/#{image.fetch('id')}")
       true
+    end
+
+    def start(labels:, ttl:, volume: nil)
+      cores = @cpus / 2.0
+      memory = @memory_gb * 1024
+      disk = [ @disk_gb, 10 ].max * 1024
+      params = {
+        image: name, region_id: client.region, cpu: cores, cores_max: cores,
+        memory_mib: memory, memory_max_mib: memory, disk_mib: disk, disk_max_mib: disk,
+        labels:, user: "root", persistent: false, idempotency_key: SecureRandom.uuid,
+        volumes: volume && [ { volume:, mount_path: Vault::MOUNT } ],
+        lifecycle_policy: { timeout_seconds: ttl, on_timeout: "delete", idle_expiry_seconds: -1 },
+        create_timeout_seconds: Daytona::START_TIMEOUT, wait_seconds: 0
+      }.compact
+      operation = client.request(:post, "sandboxes", body: params, replay: true).body
+      sandbox = Sandbox.new(operation)
+      Timeout.timeout(Daytona::START_TIMEOUT, RuntimeError, "sandbox #{sandbox.id} did not start") do
+        client.wait_for("sandboxes/#{sandbox.id}", status: "running", pending: %w[queued pending assigned booting])
+      end
+      sandbox
+    rescue StandardError
+      begin
+        sandbox&.delete
+      rescue StandardError => e
+        warn "lemans-remote: could not delete sandbox #{sandbox.id}: #{e.message}"
+      end
+      raise
     end
 
     private
@@ -159,70 +238,31 @@ module LemansRemote # :nodoc: all
     def client = LemansRemote.client
 
     def find(target = name)
-      with_read_retries { client.snapshot.get(target) }
-    rescue *SDK_ERRORS => e
-      return nil if status_code(e) == 404
-
-      raise
-    end
-
-    def discard(snapshot, target = name)
-      client.snapshot.delete(snapshot)
-      deadline = now + BUILD_TIMEOUT_SEC
-      while find(target)
-        raise "snapshot #{target} would not go away" if now > deadline
-
-        sleep POLL_INTERVAL_SEC
-      end
-      nil
-    rescue *SDK_ERRORS => e
-      return nil if status_code(e) == 404
-
-      raise
+      client.request(:get, "images/#{target}").body
+    rescue Daytona::Client::Error => e
+      raise unless e.status == 404
     end
 
     def build(logger)
-      params = ::Daytona::CreateSnapshotParams.new(
-        name: name,
-        image: ::Daytona::Image.base(BASE_IMAGE).run_commands(*SETUP_COMMANDS),
-        resources: ::Daytona::Resources.new(cpu: @cpus, memory: @memory_gb, disk: @disk_gb)
-      )
-      Timeout.timeout(BUILD_TIMEOUT_SEC, RuntimeError, "snapshot #{name} did not build within #{BUILD_TIMEOUT_SEC}s") do
-        client.snapshot.create(params, on_logs: logger)
-      end
-    rescue *SDK_ERRORS => e
-      raise unless status_code(e) == 409
+      Dir.mktmpdir("lemans-remote-gem") do |dir|
+        package = File.join(dir, "lemans.gem")
+        output, status = Open3.capture2e(Gem.ruby, "-S", "gem", "build", "lemans.gemspec", "--output", package, chdir: ROOT)
+        raise "could not package lemans: #{output}" unless status.success?
 
-      taken = find
-      raise "snapshot #{name} was taken and then vanished" if taken.nil?
-
-      await_ready(taken)
-    end
-
-    def await_ready(snapshot)
-      deadline = now + BUILD_TIMEOUT_SEC
-      activated = false
-
-      loop do
-        state = snapshot.state
-        return if state == DaytonaApiClient::SnapshotState::ACTIVE
-
-        raise "snapshot #{name} is #{state}: #{snapshot.error_reason}" if FAILED_STATES.include?(state)
-
-        if state == DaytonaApiClient::SnapshotState::INACTIVE && !activated
-          client.snapshot.activate(snapshot)
-          activated = true
+        dockerfile = Pathname(dir).join("Dockerfile")
+        dockerfile.write([ "FROM #{BASE_IMAGE}", "COPY lemans.gem /tmp/lemans.gem", *SETUP_COMMANDS.map { "RUN #{it}" } ].join("\n") + "\n")
+        logger&.call("Submitting #{name} to Daytona\n")
+        Daytona::BuildContext.new(dockerfile).with_archive do |file|
+          context = Faraday::Multipart::FilePart.new(file, "application/x-tar", "context.tar")
+          client.request(:post, "images", body: { name:, region_id: client.region, context:, dockerfile: "Dockerfile" }.compact,
+                         timeout: BUILD_TIMEOUT_SEC, replay: true) { file.rewind }.body
         end
-
-        raise "snapshot #{name} was still #{state} after #{BUILD_TIMEOUT_SEC}s" if now > deadline
-
-        sleep POLL_INTERVAL_SEC
-        snapshot = find
-        raise "snapshot #{name} vanished while it was being waited on" if snapshot.nil?
       end
-    end
+    rescue Daytona::Client::Error => e
+      raise unless e.status == 409 && (existing = find)
 
-    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      existing
+    end
   end
 
   class BenchArchive
@@ -343,70 +383,52 @@ module LemansRemote # :nodoc: all
   class Vault
     NAME = "lemans-remote-runs"
     MOUNT = "/vault"
-    READY_TIMEOUT_SEC = 180
-    POLL_INTERVAL_SEC = 2
-
-    BAD_STATES = [
-      DaytonaApiClient::VolumeState::ERROR,
-      DaytonaApiClient::VolumeState::PENDING_DELETE,
-      DaytonaApiClient::VolumeState::DELETING,
-      DaytonaApiClient::VolumeState::DELETED
-    ].freeze
-
     class << self
       def ensure
-        volume = client.volume.get(NAME, create: true)
-        deadline = now + READY_TIMEOUT_SEC
-        until volume.state == DaytonaApiClient::VolumeState::READY
-          raise "volume #{NAME} is #{volume.state}: #{volume.error_reason}" if BAD_STATES.include?(volume.state)
-          raise "volume #{NAME} was not ready after #{READY_TIMEOUT_SEC}s" if now > deadline
-
-          sleep POLL_INTERVAL_SEC
-          volume = client.volume.get(NAME)
+        volume = find
+        unless volume
+          begin
+            volume = client.request(:post, "volumes", body: { name: NAME, type: "bucket" }).body
+          rescue Daytona::Client::Error => e
+            raise unless e.status == 409 && (volume = find)
+          end
         end
-        volume
-      end
+        raise "volume #{NAME} is #{volume['status']}: #{volume['error']}" unless volume.fetch("status") == "ready"
+        raise "volume #{NAME} must be a bucket to share it between runs" unless volume.fetch("type") == "bucket"
 
-      def mount_param(volume)
-        DaytonaApiClient::SandboxVolume.new(volume_id: volume.id, mount_path: MOUNT)
+        volume.fetch("id")
       end
 
       def drop
-        volume = client.volume.get(NAME)
+        volume = find
+        return false unless volume
+
         attempts = 0
         begin
-          client.volume.delete(volume)
-        rescue DaytonaApiClient::ApiError => e
-          raise unless e.code == 409 && (attempts += 1) < 10
+          client.request(:delete, "volumes/#{volume.fetch('id')}")
+        rescue Daytona::Client::Error => e
+          raise unless e.status == 409 && (attempts += 1) < 10
 
-          sleep POLL_INTERVAL_SEC
+          sleep 2
           retry
         end
         true
-      rescue DaytonaApiClient::ApiError => e
-        return false if e.code == 404
-
-        raise
       end
 
       private
 
       def client = LemansRemote.client
 
-      def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      def find
+        client.request(:get, "volumes/#{NAME}").body
+      rescue Daytona::Client::Error => e
+        raise unless e.status == 404
+      end
     end
   end
 
   class Fleet
-    LIVE_STATES = [
-      DaytonaApiClient::SandboxState::CREATING,
-      DaytonaApiClient::SandboxState::PENDING_BUILD,
-      DaytonaApiClient::SandboxState::PULLING_SNAPSHOT,
-      DaytonaApiClient::SandboxState::RESTORING,
-      DaytonaApiClient::SandboxState::STARTING,
-      DaytonaApiClient::SandboxState::STARTED,
-      DaytonaApiClient::SandboxState::RESUMING
-    ].freeze
+    LIVE_STATES = %w[queued pending assigned booting running].freeze
 
     Row = Struct.new(:run_id, :status, :started_at, :state, :sandbox, keyword_init: true)
 
@@ -426,30 +448,20 @@ module LemansRemote # :nodoc: all
       private
 
       def sandboxes
-        LemansRemote.client.list(::Daytona::ListSandboxesQuery.new(labels: { LABEL => "1" })).to_a
+        LemansRemote.search("sandboxes", labels: JSON.generate(LABEL => "1")).map { Sandbox.new(it) }
       end
     end
   end
 
   class VaultClient
     HELPER_TTL_MINUTES = 30
-    TRANSFER_TIMEOUT_SEC = 900
 
-    def initialize(snapshot:)
-      @snapshot = snapshot
+    def initialize(provisioner)
+      @provisioner = provisioner
     end
 
     def with_helper
-      volume = Vault.ensure
-      params = ::Daytona::CreateSandboxFromSnapshotParams.new(
-        snapshot: @snapshot,
-        labels: { HELPER_LABEL => "1" },
-        auto_stop_interval: 0,
-        auto_delete_interval: 0,
-        ttl_minutes: HELPER_TTL_MINUTES,
-        volumes: [ Vault.mount_param(volume) ]
-      )
-      sandbox = LemansRemote.client.create(params)
+      sandbox = @provisioner.start(labels: { HELPER_LABEL => "1" }, ttl: HELPER_TTL_MINUTES * 60, volume: Vault.ensure)
       begin
         yield sandbox
       ensure
@@ -494,43 +506,41 @@ module LemansRemote # :nodoc: all
 
     def manifests(sandbox, only: nil, match: nil)
       args = [ only&.to_a.to_json, match.to_s ].map { Shellwords.escape(it) }.join(" ")
-      response = sandbox.process.exec(
+      response = sandbox.exec(
         command: "LEMANS_MANIFEST_READERS=#{MANIFEST_READERS} ruby -e #{Shellwords.escape(MANIFESTS_CODE)} #{args}",
         timeout: MANIFESTS_TIMEOUT_SEC
       )
-      raise "could not read the vault manifests: #{response.result}" unless response.exit_code.zero?
+      raise "could not read the vault manifests: #{response.output}" unless response.exit_code.zero?
 
-      body = response.result.to_s.strip
+      body = response.output.to_s.strip
       body.empty? ? [] : JSON.parse(body)
     end
 
     def run_log(sandbox, run_id)
       remote = "/vault/#{run_id}/run.log"
-      response = sandbox.process.exec(command: "cat #{Shellwords.escape(remote)}", timeout: 120)
+      response = sandbox.exec(command: "cat #{Shellwords.escape(remote)}", timeout: 120)
       raise "no log in the vault for #{run_id} (never launched, or still running on a sandbox that is gone)" unless response.exit_code.zero?
 
-      response.result.to_s
+      response.output.to_s
     end
 
     def archive_size(sandbox, run_id)
       remote = "/vault/#{run_id}/runs.tar.gz"
-      response = sandbox.process.exec(command: "du -h #{Shellwords.escape(remote)}", timeout: 60)
+      response = sandbox.exec(command: "du -h #{Shellwords.escape(remote)}", timeout: 60)
       return nil unless response.exit_code.zero?
 
-      response.result.to_s.split.first
+      response.output.to_s.split.first
     end
 
     def download_runs(sandbox, run_id, runs_dir)
       remote = "/vault/#{run_id}/runs.tar.gz"
-      probe = sandbox.process.exec(command: "test -f #{Shellwords.escape(remote)}", timeout: 60)
+      probe = sandbox.exec(command: "test -f #{Shellwords.escape(remote)}", timeout: 60)
       return nil unless probe.exit_code.zero?
 
       FileUtils.mkdir_p(runs_dir)
       Dir.mktmpdir("lemans-remote") do |tmp|
         local = File.join(tmp, "runs.tgz")
-        File.open(local, "wb") do |file|
-          sandbox.fs.download_file_stream(remote, timeout: TRANSFER_TIMEOUT_SEC) { file.write(it) }
-        end
+        sandbox.download(remote, local)
         _, err, status = Open3.capture3("tar", "-xzf", local, "-C", runs_dir)
         raise "could not unpack #{run_id}: #{err}" unless status.success?
 
@@ -550,11 +560,11 @@ module LemansRemote # :nodoc: all
              "data = JSON.parse(File.read(path)); " \
              'data["pulled_at"] = Time.now.utc.iso8601; ' \
              "File.write(path, JSON.pretty_generate(data))"
-      sandbox.process.exec(command: "ruby -e #{Shellwords.escape(code)} #{Shellwords.escape(run_id)}", timeout: 60)
+      sandbox.exec(command: "ruby -e #{Shellwords.escape(code)} #{Shellwords.escape(run_id)}", timeout: 60)
     end
 
     def clobber(sandbox, run_id)
-      sandbox.process.exec(command: "rm -rf /vault/#{Shellwords.escape(run_id)}", timeout: 60)
+      sandbox.exec(command: "rm -rf /vault/#{Shellwords.escape(run_id)}", timeout: 60)
     end
   end
 
@@ -562,17 +572,15 @@ module LemansRemote # :nodoc: all
     POLL_INTERVAL_SEC = 3
     LOG_CHUNK_BYTES = 262_144
     SETUP_TIMEOUT_SEC = 300
-    TRANSFER_TIMEOUT_SEC = 900
     TIMED_OUT = 124
-    CREATE_ATTEMPTS = 3
 
     # `command` replaces the `lemans run` built from tasks/models/args; `sources`
     # are run dirs (relative to `runs_dir`) shipped into the sandbox's runs/
     # for the command to read, and dropped again before the results leave it.
-    def initialize(bench:, snapshot:, run_id:, tasks:, models:, extra_args:, extra_env:,
-                   timeout_sec:, runs_dir:, keep:, sync:, shell:, launch_interval: 0, command: nil, sources: [], requires: [])
+    def initialize(bench:, provisioner:, run_id:, tasks:, models:, extra_args:, extra_env:,
+                   timeout_sec:, runs_dir:, keep:, sync:, shell:, command: nil, sources: [], requires: [])
       @bench = bench
-      @snapshot = snapshot
+      @provisioner = provisioner
       @run_id = run_id
       @tasks = tasks
       @models = models
@@ -583,7 +591,6 @@ module LemansRemote # :nodoc: all
       @keep = keep
       @sync = sync
       @shell = shell
-      @launch_interval = launch_interval
       @command = command
       @sources = sources
       @requires = requires
@@ -611,70 +618,31 @@ module LemansRemote # :nodoc: all
       volume = Vault.ensure
       sandbox = create_sandbox(volume)
       say :sandbox, "#{sandbox.id} (run #{@run_id})"
-      launched = false
+      submitted = false
       begin
         upload_bench(sandbox)
         upload_control_files(sandbox)
+        submitted = true
         launch(sandbox)
-        launched = true
+      rescue Daytona::Client::Error => e
+        submitted = false if e.status && e.status.between?(400, 499) && e.status != 408
+        raise unless submitted
+
+        raise "could not confirm launch of #{@run_id}: #{e.message}. Check lemans-remote status --history before retrying"
       ensure
-        teardown(sandbox) unless launched
+        teardown(sandbox) unless submitted
       end
       0
     end
 
-    # Daytona sometimes never starts a sandbox it accepted; the SDK gives up
-    # after a minute and the half-made sandbox stays behind under this run's
-    # labels. A retry waits the launch interval first.
     def create_sandbox(volume = nil)
-      attempt = 0
-      begin
-        attempt += 1
-        LemansRemote.client.create(sandbox_params(volume))
-      rescue *Backend::Retries::SDK_ERRORS => e
-        drop_half_created
-        raise if attempt >= CREATE_ATTEMPTS
-
-        say :retry, "sandbox did not start (#{e.message}), attempt #{attempt + 1}/#{CREATE_ATTEMPTS}", :yellow
-        sleep @launch_interval if @launch_interval.positive?
-        retry
-      end
+      labels = { LABEL => "1", RUN_ID_LABEL => @run_id, STATUS_LABEL => "running", STARTED_AT_LABEL => @started_at }
+      @provisioner.start(labels:, ttl: @timeout_sec + 3600, volume:)
     end
 
-    # Runs from the rescue of a failed creation, so it must not raise: an
-    # exception here would replace the creation error and end the retries.
-    def drop_half_created
-      query = ::Daytona::ListSandboxesQuery.new(labels: { RUN_ID_LABEL => @run_id })
-      LemansRemote.client.list(query).each do |sandbox|
-        sandbox.delete
-      rescue StandardError => e
-        warn "lemans-remote: could not delete half-created sandbox #{sandbox.id}: #{e.message}"
-      end
-    rescue StandardError => e
-      warn "lemans-remote: could not list the sandboxes of #{@run_id}: #{e.message}"
-    end
-
-    def sandbox_params(volume)
-      ::Daytona::CreateSandboxFromSnapshotParams.new(
-        snapshot: @snapshot,
-        env_vars: env_vars,
-        labels: {
-          LABEL => "1",
-          RUN_ID_LABEL => @run_id,
-          STATUS_LABEL => "running",
-          STARTED_AT_LABEL => @started_at
-        },
-        auto_stop_interval: 0,
-        auto_delete_interval: volume ? REAP_MINUTES : 60,
-        ttl_minutes: (@timeout_sec / 60.0).ceil + 60,
-        volumes: volume ? [ Vault.mount_param(volume) ] : nil
-      )
-    end
-
+    # Daytona reserves DAYTONA_* at VM creation. The run process accepts them.
     def env_vars
       vars = (ENV_ALLOWLIST + @extra_env).filter_map { |key| [ key, ENV[key] ] if ENV[key] }.to_h
-      daytona_key = ENV["DAYTONA_API_KEY"] || ENV["DAYTONA_TOKEN"]
-      vars["DAYTONA_API_KEY"] = daytona_key if daytona_key
       revision = @bench.revision.to_env
       vars["COMMIT_SHA"] = revision if revision
       vars
@@ -686,7 +654,7 @@ module LemansRemote # :nodoc: all
         archive = BenchArchive.new(bench: @bench, selected_tasks: @tasks.empty? ? nil : @tasks)
                               .pack(to: File.join(tmp, "bench.tgz"))
         File.open(archive, "rb") do |file|
-          sandbox.fs.upload_file_stream(file, REMOTE_BENCH_ARCHIVE, timeout: TRANSFER_TIMEOUT_SEC)
+          sandbox.upload(file, REMOTE_BENCH_ARCHIVE)
         end
       end
       exec!(sandbox, "mkdir -p #{REMOTE_BENCH_DIR} && " \
@@ -710,7 +678,7 @@ module LemansRemote # :nodoc: all
         raise "could not pack the runs: #{err}" unless status.success?
 
         File.open(archive, "rb") do |file|
-          sandbox.fs.upload_file_stream(file, REMOTE_SOURCES_ARCHIVE, timeout: TRANSFER_TIMEOUT_SEC)
+          sandbox.upload(file, REMOTE_SOURCES_ARCHIVE)
         end
       end
       exec!(sandbox, "mkdir -p #{REMOTE_BENCH_DIR}/runs && " \
@@ -729,14 +697,9 @@ module LemansRemote # :nodoc: all
     def execute(sandbox)
       command = remote_command
       say :run, command
-      session = "lemans-remote-#{SecureRandom.hex(4)}"
-      sandbox.process.create_session(session)
       wrapped = "(\ncd #{REMOTE_BENCH_DIR} && #{command}\n) > #{REMOTE_LOG} 2>&1\n" \
                 "echo $? > #{REMOTE_STATUS}"
-      sandbox.process.execute_session_command(
-        session_id: session,
-        req: ::Daytona::SessionExecuteRequest.new(command: wrapped, run_async: true)
-      )
+      sandbox.launch(wrapped, env: env_vars)
       stream_until_done(sandbox)
     end
 
@@ -758,17 +721,12 @@ module LemansRemote # :nodoc: all
     end
 
     def upload_blob(sandbox, content, remote_path)
-      sandbox.fs.upload_file_stream(StringIO.new(content), remote_path, timeout: TRANSFER_TIMEOUT_SEC)
+      sandbox.upload(StringIO.new(content), remote_path)
     end
 
     def launch(sandbox)
       say :run, remote_command
-      session = "lemans-remote-#{SecureRandom.hex(4)}"
-      sandbox.process.create_session(session)
-      sandbox.process.execute_session_command(
-        session_id: session,
-        req: ::Daytona::SessionExecuteRequest.new(command: "bash #{REMOTE_WRAPPER}", run_async: true)
-      )
+      sandbox.launch("bash #{REMOTE_WRAPPER}", env: env_vars)
     end
 
     def run_metadata(sandbox)
@@ -780,7 +738,7 @@ module LemansRemote # :nodoc: all
         "args" => @extra_args,
         "command" => remote_command,
         "lemans_version" => Lemans::VERSION,
-        "snapshot" => @snapshot,
+        "snapshot" => @provisioner.name,
         "sandbox_id" => sandbox.id,
         "started_at" => @started_at,
         "timeout_sec" => @timeout_sec
@@ -791,11 +749,11 @@ module LemansRemote # :nodoc: all
       vault_dir = "#{Vault::MOUNT}/#{@run_id}"
       <<~BASH
         #!/bin/bash
-        set -u
+        set -eu
         ruby #{REMOTE_HOOKS} start
-        (cd #{REMOTE_BENCH_DIR} && #{remote_command}) > #{REMOTE_LOG} 2>&1
-        status=$?
-        cp #{REMOTE_LOG} #{vault_dir}/run.log || true
+        status=0
+        (cd #{REMOTE_BENCH_DIR} && #{remote_command}) > #{REMOTE_LOG} 2>&1 || status=$?
+        cp #{REMOTE_LOG} #{vault_dir}/run.log
         #{drop_sources_command}
         if [ -d #{REMOTE_BENCH_DIR}/runs ]; then
           tar -czf #{vault_dir}/runs.tar.gz -C #{REMOTE_BENCH_DIR}/runs .
@@ -829,16 +787,17 @@ module LemansRemote # :nodoc: all
           status = exit_code.zero? ? "success" : "failed"
           write_manifest("status" => status, "exit_code" => exit_code, "finished_at" => Time.now.utc.iso8601)
           begin
-            require "openssl"
-            require "daytona"
-            sandbox = Daytona::Daytona.new.get(META.fetch("sandbox_id"))
-            sandbox.labels = {
+            require "lemans"
+            client = Lemans::Environments::Daytona.client
+            path = "sandboxes/\#{META.fetch('sandbox_id')}"
+            labels = {
               "#{LABEL}" => "1",
               "#{RUN_ID_LABEL}" => META.fetch("run_id"),
               "#{STATUS_LABEL}" => status,
               "#{STARTED_AT_LABEL}" => META.fetch("started_at")
             }
-            sandbox.stop
+            client.request(:put, "\#{path}/labels", body: { labels: }, replay: true)
+            client.request(:delete, path, replay: true)
           rescue StandardError => e
             warn "finalize: \#{e.class}: \#{e.message}"
           end
@@ -869,21 +828,21 @@ module LemansRemote # :nodoc: all
     end
 
     def read_log(sandbox, offset)
-      response = sandbox.process.exec(
+      response = sandbox.exec(
         command: "tail -c +#{offset + 1} #{REMOTE_LOG} 2>/dev/null | head -c #{LOG_CHUNK_BYTES}",
         timeout: 60
       )
-      response.result.to_s
+      response.output.to_s
     end
 
     def read_status(sandbox)
-      response = sandbox.process.exec(command: "cat #{REMOTE_STATUS} 2>/dev/null", timeout: 60)
-      value = response.result.to_s.strip
+      response = sandbox.exec(command: "cat #{REMOTE_STATUS} 2>/dev/null", timeout: 60)
+      value = response.output.to_s.strip
       value.match?(/\A\d+\z/) ? Integer(value) : nil
     end
 
     def collect(sandbox)
-      probe = sandbox.process.exec(command: "test -d #{REMOTE_BENCH_DIR}/runs", timeout: 60)
+      probe = sandbox.exec(command: "test -d #{REMOTE_BENCH_DIR}/runs", timeout: 60)
       unless probe.exit_code.zero?
         say :collect, "no runs directory in the sandbox — nothing to download", :yellow
         return
@@ -893,9 +852,7 @@ module LemansRemote # :nodoc: all
       FileUtils.mkdir_p(@runs_dir)
       Dir.mktmpdir("lemans-remote") do |tmp|
         local = File.join(tmp, "runs.tgz")
-        File.open(local, "wb") do |file|
-          sandbox.fs.download_file_stream(REMOTE_RUNS_ARCHIVE, timeout: TRANSFER_TIMEOUT_SEC) { file.write(it) }
-        end
+        sandbox.download(REMOTE_RUNS_ARCHIVE, local)
         _, err, status = Open3.capture3("tar", "-xzf", local, "-C", @runs_dir)
         raise "could not unpack the runs: #{err}" unless status.success?
       end
@@ -914,8 +871,8 @@ module LemansRemote # :nodoc: all
     end
 
     def exec!(sandbox, command)
-      response = sandbox.process.exec(command: command, timeout: SETUP_TIMEOUT_SEC)
-      raise "`#{command}` failed (exit #{response.exit_code}): #{response.result}" unless response.exit_code.zero?
+      response = sandbox.exec(command: command, timeout: SETUP_TIMEOUT_SEC)
+      raise "`#{command}` failed (exit #{response.exit_code}): #{response.output}" unless response.exit_code.zero?
 
       response
     end
@@ -932,23 +889,23 @@ module LemansRemote # :nodoc: all
 
     def self.exit_on_failure? = true
 
-    class_option :cpus, type: :numeric, default: 2, desc: "Orchestrator vCPUs (part of the snapshot identity)"
+    class_option :cpus, type: :numeric, default: 2, desc: "Orchestrator vCPUs"
     class_option :memory, type: :numeric, default: 4, desc: "Orchestrator memory, GiB"
     class_option :disk, type: :numeric, default: 10, desc: "Orchestrator disk, GiB"
 
-    desc "provision", "Build the orchestrator snapshot (lemans #{Lemans::VERSION} preinstalled)"
-    option :force, type: :boolean, default: false, desc: "Discard the existing snapshot and rebuild"
+    desc "provision", "Build the orchestrator image (lemans #{Lemans::VERSION} preinstalled)"
+    option :force, type: :boolean, default: false, desc: "Discard the existing image and rebuild"
     def provision
       provisioner = build_provisioner
       if provisioner.provisioned? && !options[:force]
-        say_status :snapshot, "#{provisioner.name} already provisioned", :green
+        say_status :image, "#{provisioner.name} already provisioned", :green
         provisioner.call
         return
       end
 
       say_status :build, provisioner.name
       provisioner.call(force: options[:force], logger: ->(chunk) { print chunk })
-      say_status :snapshot, "#{provisioner.name} ready", :green
+      say_status :image, "#{provisioner.name} ready", :green
     rescue Lemans::ConfigError, RuntimeError => e
       raise Thor::Error, "lemans-remote: #{e.message}"
     end
@@ -997,7 +954,7 @@ module LemansRemote # :nodoc: all
       raise Thor::Error, "lemans-remote: no such task(s): #{unknown.join(", ")}" if unknown.any?
 
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: snapshot #{provisioner.name} not found — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
 
       attempts = options[:attempts].to_i
       raise Thor::Error, "lemans-remote: --attempts must be at least 1" if attempts < 1
@@ -1081,7 +1038,7 @@ module LemansRemote # :nodoc: all
                                              allow_scored: options[:allow_scored]).attempts
 
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: snapshot #{provisioner.name} not found — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
 
       jobs = options[:sync] || options[:run_in_band] ? [ sources ] : sources.map { [ it ] }
       Vault.ensure unless options[:sync]
@@ -1142,8 +1099,8 @@ module LemansRemote # :nodoc: all
     def logs(run_id)
       row = Fleet.rows.find { it.run_id == run_id }
       text =
-        if row&.state == DaytonaApiClient::SandboxState::STARTED
-          row.sandbox.process.exec(command: "cat #{REMOTE_LOG} 2>/dev/null", timeout: 60).result.to_s
+        if row&.state == "running"
+          row.sandbox.exec(command: "cat #{REMOTE_LOG} 2>/dev/null", timeout: 60).output.to_s
         elsif row && Fleet::LIVE_STATES.include?(row.state)
           # The vault gets the log when the run exits, and a sandbox still
           # coming up has nothing to read yet
@@ -1273,30 +1230,29 @@ module LemansRemote # :nodoc: all
       raise Thor::Error, "lemans-remote: #{e.message}"
     end
 
-    desc "snapshots", "List lemans-remote orchestrator snapshots"
+    desc "snapshots", "List lemans-remote orchestrator images"
     def snapshots
       current = build_provisioner.name
-      rows = all_snapshots.select { it.name.start_with?("#{LABEL}-") }.map do |snap|
-        shape = "#{snap.cpu.to_i}cpu/#{snap.mem.to_i}gb/#{snap.disk.to_i}gb"
-        [ snap.name, snap.state, shape, snap.created_at.to_s[0, 19], snap.last_used_at.to_s[0, 19],
-         snap.name == current ? "current" : "-" ]
+      rows = LemansRemote.search("images", name_prefix: "#{LABEL}-").map do |image|
+        [ image.fetch("name"), image.fetch("status"), image["region_id"], image["created_at"].to_s[0, 19],
+         image["name"] == current ? "current" : "-" ]
       end
 
       if rows.empty?
-        say "no lemans-remote snapshots — run `lemans-remote provision` first"
+        say "no lemans-remote images — run `lemans-remote provision` first"
         return
       end
 
       rows.sort_by! { it[3].to_s }
       rows.reverse!
-      print_table([ %w[snapshot state shape created last-used note] ] + rows)
-      say "delete old ones with `lemans-remote deprovision --name SNAPSHOT`"
+      print_table([ %w[image state region created note] ] + rows)
+      say "delete old ones with `lemans-remote deprovision --name IMAGE`"
     rescue Lemans::ConfigError, RuntimeError => e
       raise Thor::Error, "lemans-remote: #{e.message}"
     end
 
-    desc "deprovision", "Delete the orchestrator snapshot"
-    option :name, desc: "Delete a specific snapshot by name (default: the one for this shape and version)"
+    desc "deprovision", "Delete the orchestrator image"
+    option :name, desc: "Delete a specific image by name (default: the current orchestrator image)"
     def deprovision
       provisioner = build_provisioner
       target = options[:name] || provisioner.name
@@ -1376,7 +1332,7 @@ module LemansRemote # :nodoc: all
     def launch_batch(bench, tasks, models, provisioner, attempt: nil)
       Runner.new(
         bench: bench,
-        snapshot: provisioner.name,
+        provisioner:,
         run_id: build_run_id(bench, tasks, models, attempt),
         tasks: tasks,
         models: models,
@@ -1387,7 +1343,6 @@ module LemansRemote # :nodoc: all
         keep: options[:keep],
         sync: options[:sync],
         shell: shell,
-        launch_interval: options[:launch_interval].to_f,
         requires:
       ).call
     end
@@ -1421,7 +1376,7 @@ module LemansRemote # :nodoc: all
       models = sources.map(&:model).uniq
       Runner.new(
         bench: bench,
-        snapshot: provisioner.name,
+        provisioner:,
         run_id: build_run_id(bench, tasks, models, kind: "restart"),
         tasks: tasks,
         models: models,
@@ -1432,7 +1387,6 @@ module LemansRemote # :nodoc: all
         keep: options[:keep],
         sync: options[:sync],
         shell: shell,
-        launch_interval: options[:launch_interval].to_f,
         command: restart_command(sources),
         sources: sources.map { |source| runs_root.glob("**/#{source.id}").find(&:directory?).relative_path_from(runs_root).to_s },
         requires:
@@ -1479,29 +1433,16 @@ module LemansRemote # :nodoc: all
 
     def name_part(value) = value.to_s.downcase.gsub(/[^a-z0-9._+]+/, "-").gsub(/\A[-.]+|[-.]+\z/, "")
 
-    def all_snapshots
-      items = []
-      page = 1
-      loop do
-        result = LemansRemote.client.snapshot.list(page: page, limit: 200)
-        items.concat(result.items)
-        break if page >= result.total_pages.to_i
-
-        page += 1
-      end
-      items
-    end
-
     def with_vault(&block)
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: snapshot #{provisioner.name} not found — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
 
-      vault = VaultClient.new(snapshot: provisioner.name)
+      vault = VaultClient.new(provisioner)
       vault.with_helper { |sandbox| block.call(vault, sandbox) }
     end
 
     def clobber_stopped
-      stopped = Fleet.rows.select { it.state == DaytonaApiClient::SandboxState::STOPPED }
+      stopped = Fleet.rows.select { it.state == "stopped" }
       if stopped.empty?
         say_status :clean, "no stopped run sandboxes", :green
         return
@@ -1526,7 +1467,7 @@ module LemansRemote # :nodoc: all
     # creation (async ones also upload the wrapper); a sandbox whose launcher
     # process died mid-flight has neither, forever.
     def orphan?(sandbox)
-      !sandbox.process.exec(command: "test -d #{REMOTE_BENCH_DIR} -o -f #{REMOTE_WRAPPER}", timeout: 60).exit_code.zero?
+      !sandbox.exec(command: "test -d #{REMOTE_BENCH_DIR} -o -f #{REMOTE_WRAPPER}", timeout: 60).exit_code.zero?
     rescue StandardError
       false
     end
