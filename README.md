@@ -92,7 +92,7 @@ agent:
                                  # append #<effort> (e.g. openrouter/openai/gpt-5.6-luna#xhigh) to pin the reasoning effort
   timeout: 30m
   step_limit: 100
-  cost_limit: 5.0
+  cost_limit: 5.0 # limit by actual provider-reported charges, with estimated price as fallback
   # max_output_tokens: 32768                        # [optional] output cap per model call, for hosts that reserve the model's full max output out of the context window (default: the provider's)
   environment:
     network: # the sandbox network while the agent works: just enough to reach the model
@@ -272,15 +272,17 @@ The report is built based on data from `result.json` in each trial.
 
 | Metric | Meaning |
 | --- | --- |
-| `steps` | Recorded model responses across the root session and its subagents. A response containing several tool calls counts once. The ATIF trajectory uses the same convention for `final_metrics.total_steps`. |
-| `input_tokens`, `output_tokens`, `tokens` | Input includes fresh input, cache reads and cache writes. Output includes reasoning where the provider meters it as output. CSV `tokens` sums input and output. |
-| `cached_tokens`, `cache_write_tokens` | Cache reads and writes within the input total, when available. |
-| `reasoning_tokens` | Provider-reported reasoning tokens, when available for the full session. |
-| `cost_usd` | Estimated API list price for the work, including subagents. |
-| `billed_cost_usd` | Provider-reported charges when every call has a charge. Subscription CLIs leave this field empty. |
-| `duration` | Wall-clock seconds from the first phase’s start to the last phase's finish, including setup, agent execution, verification, and time between phases. |
-| `phases[].duration` | Wall-clock seconds from that phase's `started_at` to its `finished_at`, rounded to one decimal place. An unfinished phase has a null duration. |
+| `steps` | Recorded model responses across the root session and its subagents. A response containing several tool calls counts once. |
+| `tokens` | Sum of `input_tokens` and `output_tokens`. |
+| `input_tokens` | Total input tokens processed, including fresh input, cache reads and cache writes. |
+| `output_tokens` | Total output tokens generted, including reasoning tokens. |
+| `cached_tokens` | Subset of `input_tokens` served from the provider's cache. |
+| `cost_usd` | Estimated total cost at published API rates, excluding any discounts. |
+| `billed_cost_usd` | Actual billed total, or `null` when the charge is unknown, including for subscription runs. |
+| `duration` | Wall-clock seconds from the first phase’s start to the last phase's finish, including the time between phases. |
+| `phases[].duration` | Wall-clock seconds for each phase (environment setup, agent execution, and verification). An unfinished phase has a null duration. |
 
+Additionally, each agent adapter records provider-specific metrics in `agent.result.json`. These can include more granular counts for input and output tokens (cache writes, reasoning tokens, etc), as well as the evidence used to estimate `cost_usd` (price registry, rates, etc).
 
 ### 6. Extensions
 
