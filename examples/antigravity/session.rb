@@ -23,21 +23,31 @@ class AntigravityAgent::Session
 
     elapsed = prior.dig("timing", "executor_elapsed_seconds")
     unless elapsed.is_a?(Numeric) && elapsed.finite? && elapsed >= 0 && prior["model"].is_a?(String) && prior["pricing"].is_a?(Hash) &&
-           prior["transcript"].is_a?(Array) && prior["transcript"].all?(Hash) &&
-           prior["streams"].is_a?(Array) && prior["streams"].all? { |s| s.is_a?(Array) && s.all?(Hash) } &&
-           Base64.strict_decode64(prior.fetch("database")).start_with?("SQLite format 3\0")
+           prior["streams"].is_a?(Array) && prior["streams"].all? { |s| s.is_a?(Array) && s.all?(Hash) }
       raise Lemans::ConfigError, "antigravity: invalid native session checkpoint"
     end
-    Base64.strict_decode64(prior["wal"]) if prior["wal"]
-    files = prior.fetch("brain_files", {})
+    children = prior.fetch("subagents", {})
+    unless children.is_a?(Hash) && children.keys.all? { |key| UUID.match?(key) && key != id }
+      raise Lemans::ConfigError, "antigravity: invalid subagent checkpoint"
+    end
+    [ prior, *children.values ].each { |conversation| validate_checkpoint!(conversation) }
+    prior
+  rescue JSON::ParserError, ArgumentError, TypeError, KeyError
+    raise Lemans::ConfigError, "antigravity: invalid native session checkpoint"
+  end
+
+  def self.validate_checkpoint!(conversation)
+    unless conversation.is_a?(Hash) && conversation["transcript"].is_a?(Array) && conversation["transcript"].all?(Hash) &&
+           Base64.strict_decode64(conversation.fetch("database")).start_with?("SQLite format 3\0")
+      raise Lemans::ConfigError, "antigravity: invalid native session checkpoint"
+    end
+    Base64.strict_decode64(conversation["wal"]) if conversation["wal"]
+    files = conversation.fetch("brain_files", {})
     raise Lemans::ConfigError, "antigravity: invalid recovery files" unless files.is_a?(Hash)
     files.each do |path, data|
       raise Lemans::ConfigError, "antigravity: invalid recovery file path" unless brain_file?(path)
       Base64.strict_decode64(data)
     end
-    prior
-  rescue JSON::ParserError, ArgumentError, TypeError, KeyError
-    raise Lemans::ConfigError, "antigravity: invalid native session checkpoint"
   end
 
   def self.brain_file?(path)
@@ -55,11 +65,12 @@ class AntigravityAgent::Session
     write_file("#{CONFIG}/settings.json", JSON.generate(settings))
     @environment.upload(auth_file, "#{CONFIG}/antigravity-oauth-token") if auth_file
     if prior
-      id = prior.fetch("conversation_id")
-      db = "#{CONFIG}/conversations/#{id}.db"
-      write_file(db, Base64.strict_decode64(prior.fetch("database")))
-      write_file("#{db}-wal", Base64.strict_decode64(prior["wal"])) if prior["wal"]
-      prior.fetch("brain_files", {}).each { |path, data| write_file("#{CONFIG}/brain/#{id}/#{path}", Base64.strict_decode64(data)) }
+      prior.fetch("subagents", {}).merge(prior.fetch("conversation_id") => prior).each do |id, conversation|
+        db = "#{CONFIG}/conversations/#{id}.db"
+        write_file(db, Base64.strict_decode64(conversation.fetch("database")))
+        write_file("#{db}-wal", Base64.strict_decode64(conversation["wal"])) if conversation["wal"]
+        conversation.fetch("brain_files", {}).each { |path, data| write_file("#{CONFIG}/brain/#{id}/#{path}", Base64.strict_decode64(data)) }
+      end
     end
     @environment.exec!("chown -Rh 65534:65534 #{HOME_DIR}", env: SYSTEM_ENV)
   end
@@ -67,9 +78,22 @@ class AntigravityAgent::Session
   def collect(id, prior:)
     databases = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'", env: SYSTEM_ENV).output.lines(chomp: true)
     id = File.basename(databases.first, ".db") if id.to_s.empty? && databases.one?
-    raw = { "conversation_id" => id, "transcript" => prior&.fetch("transcript") || [] }
-    return raw unless id.is_a?(String) && UUID.match?(id)
+    return { "conversation_id" => id, "transcript" => [] } unless id.is_a?(String) && UUID.match?(id)
 
+    raw = collect_conversation(id, databases, prior).merge("conversation_id" => id)
+    children = databases.map { File.basename(it, ".db") }.select { UUID.match?(it) && it != id }
+    raw["subagents"] = children.to_h { |child| [ child, collect_conversation(child, databases, prior&.dig("subagents", child)) ] }
+    raw
+  end
+
+  def close
+    @environment.exec!("rm -rf -- #{HOME_DIR} #{STATE}/stderr", env: SYSTEM_ENV) if @created
+  end
+
+  private
+
+  def collect_conversation(id, databases, prior)
+    raw = { "transcript" => prior&.fetch("transcript") || [] }
     db = "#{CONFIG}/conversations/#{id}.db"
     if databases.include?("#{id}.db")
       raw["database"] = Base64.strict_encode64(download(db))
@@ -84,12 +108,6 @@ class AntigravityAgent::Session
     raw["brain_files"] = files.select { self.class.brain_file?(it) }.to_h { |path| [ path, Base64.strict_encode64(download("#{brain}/#{path}")) ] }
     raw
   end
-
-  def close
-    @environment.exec!("rm -rf -- #{HOME_DIR} #{STATE}/stderr", env: SYSTEM_ENV) if @created
-  end
-
-  private
 
   def download(path)
     Tempfile.create("lemans-agy") do |file|

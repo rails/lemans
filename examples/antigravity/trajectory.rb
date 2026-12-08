@@ -6,13 +6,19 @@ class AntigravityAgent::Trajectory
   attr_accessor :session_id
   attr_reader :steps, :response_indices
 
-  def initialize(result)
+  def initialize(result, conversation_ids: nil)
     @result = result
     @session_id = result["atif_session_id"] || result["conversation_id"]
     @steps = []
     @response_indices = []
     @model = result.fetch("model").split("#", 2).first
     @counts = {}
+    children = result.fetch("subagents", {})
+    conversation_ids ||= children.keys
+    @children = children.map do |id, checkpoint|
+      child = result.slice("model", "pricing", "version", "streams").merge(checkpoint, "conversation_id" => id)
+      self.class.new(child, conversation_ids:)
+    end
     read_streams(result.fetch("streams"))
     pending = []
     records.each do |record|
@@ -43,6 +49,13 @@ class AntigravityAgent::Trajectory
         if (call = pending.shift)
           observation = { source_call_id: call.fetch(:tool_call_id), content: message(record),
                           extra: record.slice("type", "status", "exit_code", "exitCode", "error") }
+          if call[:function_name] == "invoke_subagent" && (child = observation[:content][/"conversationId"\s*:\s*"([\da-f-]+)"/i, 1])
+            if conversation_ids.include?(child)
+              observation[:subagent_trajectory_ref] = [ { trajectory_id: child } ]
+            else
+              @missing_child = true
+            end
+          end
           (@steps.last[:observation] ||= { results: [] })[:results] << observation
         elsif record["content"] || record["error"] || %w[ERROR FAILED].include?(record["status"])
           add_step(record, "system")[:extra] = record.slice("type", "status")
@@ -52,18 +65,35 @@ class AntigravityAgent::Trajectory
   end
 
   def to_atif
-    { schema_version: "ATIF-v1.7", session_id:, agent: { name: AntigravityAgent::NAME, version: @result["version"], model_name: @model },
-      steps:, final_metrics: totals, extra: { conversation_id: @result["conversation_id"], outcome: @result["outcome"], error: @result["error"] }.compact }
+    measured = usage
+    metrics = { total_steps: measured.steps, total_prompt_tokens: measured.input_tokens, total_completion_tokens: measured.output_tokens,
+                total_cached_tokens: measured.cached_tokens, total_cost_usd: measured.estimated_cost_usd }.compact
+    reasoning = reasoning_tokens
+    metrics[:extra] = { total_reasoning_tokens: reasoning } if reasoning
+    { schema_version: "ATIF-v1.7", session_id:, trajectory_id: @result["conversation_id"],
+      agent: { name: AntigravityAgent::NAME, version: @result["version"], model_name: @model }, steps:, final_metrics: metrics,
+      notes: "Steps count model calls. The root totals include all delegated conversations.",
+      subagent_trajectories: (@children.reject { it.steps.empty? }.map(&:to_atif) if @children.any?),
+      extra: { conversation_id: @result["conversation_id"], outcome: @result["outcome"], error: @result["error"] }.compact }.compact
   end
 
   def measured_response?(indices) = indices.any? { @counts.key?(it) }
 
   def usage
-    return unless totals[:total_prompt_tokens]
+    return Lemans::Result::Usage.from_json({}) if @missing_child
 
-    Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens], output_tokens: totals[:total_completion_tokens],
-                              cached_tokens: totals[:total_cached_tokens], steps: (response_indices | @counts.keys).size,
-                              cost_usd: totals[:total_cost_usd], cost_source: @cost_source)
+    calls = response_indices | @counts.keys
+    local = Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens], output_tokens: totals[:total_completion_tokens],
+                                      cached_tokens: totals[:total_cached_tokens], steps: (calls.size unless calls.empty?),
+                                      estimated_cost_usd: totals[:total_cost_usd], billed_cost_usd: nil)
+    @children.sum(local, &:usage)
+  end
+
+  def reasoning_tokens
+    return if @missing_child
+
+    counts = [ totals[:total_reasoning_tokens], *@children.map(&:reasoning_tokens) ]
+    counts.sum if counts.all?
   end
 
   private
@@ -85,10 +115,10 @@ class AntigravityAgent::Trajectory
           record_usage(index, payload["usage"]) if payload["step_type"] == "agent_response"
         when "result"
           # agy reports cumulative conversation usage, including on --conversation.
-          counts = payload["usage"]
-          next unless counts && counts.key?("input_tokens") && counts.key?("output_tokens")
+          counts = counters(payload["usage"])
+          next if counts.empty?
 
-          @receipt = @receipt.to_h.merge(counts.compact) { |_, old, current| [ old, current ].max }
+          @receipt = counts
           @receipt_index = if stream_index == streams.size - 1
             Float::INFINITY
           elsif last_index >= 0
@@ -100,9 +130,14 @@ class AntigravityAgent::Trajectory
   end
 
   def record_usage(index, counts)
-    return unless counts && counts.key?("input_tokens") && counts.key?("output_tokens")
+    counts = counters(counts)
+    return if counts.empty?
 
-    @counts[index] = @counts.fetch(index, {}).merge(counts.compact) { |_, old, current| [ old, current ].max }
+    @counts[index] = @counts.fetch(index, {}).merge(counts) { |_, old, current| [ old, current ].max }
+  end
+
+  def counters(usage)
+    usage.to_h.slice("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens").compact
   end
 
   def records
@@ -150,37 +185,39 @@ class AntigravityAgent::Trajectory
 
   def metrics(counts, model)
     input, output = counts.values_at("input_tokens", "output_tokens")
-    cached = counts["cache_read_tokens"].to_i
+    cached = counts["cache_read_tokens"]
+    prompt = input + cached if input && cached
     price = @result.dig("pricing", model)
-    if price && (cached.zero? || price["cached"])
+    if price && (threshold = price["long_context_threshold"]) && prompt && prompt > threshold
+      price = price.merge(price.fetch("long_context"))
+    end
+    if price && prompt && output && (cached.zero? || price["cached"])
       cost = (input * price.fetch("input") + output * price.fetch("output") + cached * price["cached"].to_f) / 1_000_000.0
     end
-    { prompt_tokens: input + cached, completion_tokens: output, cached_tokens: cached, cost_usd: cost, extra: counts.slice("thinking_tokens") }.compact
+    { prompt_tokens: prompt, completion_tokens: output, cached_tokens: cached, cost_usd: cost, extra: counts.slice("thinking_tokens") }.compact
   end
 
   def totals
     @totals ||= begin
-      totals = { total_steps: steps.size }
+      totals = {}
       counts = aggregate_counts
       if counts
         models = steps.filter_map { it[:model_name] }.uniq
-        summary = metrics(counts, models.size == 1 ? models.first : @model)
+        model = models.first || @model
+        summary = metrics(counts, model)
         totals.merge!(total_prompt_tokens: summary[:prompt_tokens], total_completion_tokens: summary[:completion_tokens],
-                      total_cached_tokens: summary[:cached_tokens])
-        cost = summary[:cost_usd] if models.size <= 1
-        if models.size > 1
+                      total_cached_tokens: summary[:cached_tokens], total_reasoning_tokens: counts["thinking_tokens"])
+        threshold = @result.dig("pricing", model, "long_context_threshold")
+        if models.size > 1 || (threshold && summary[:prompt_tokens] && summary[:prompt_tokens] > threshold)
           entries = steps.filter_map { it[:metrics] }
           if entries.size == response_indices.size && entries.all? { it[:cost_usd] } &&
              %i[prompt_tokens completion_tokens cached_tokens].all? { |key| entries.sum { it[key] } == summary[key] }
             cost = entries.sum { it[:cost_usd] }
           end
+        else
+          cost = summary[:cost_usd]
         end
-        if cost
-          prices = (models.empty? ? [ @model ] : models).map { @result.fetch("pricing").fetch(it) }
-          @cost_source = Lemans::Result::CostSource.build(name: :model_registry, model: @model, priced_as: prices.map { it["model"] }.uniq.join(", "),
-                                                         registry: prices.first["registry"])
-          totals.merge!(total_cost_usd: cost, extra: { cost_source: @cost_source.to_h })
-        end
+        totals[:total_cost_usd] = cost if cost
       end
       totals
     end
@@ -191,11 +228,13 @@ class AntigravityAgent::Trajectory
     return if response_indices.any? { |index| index > boundary && !@counts.key?(index) }
     return if !@receipt && @counts.empty?
 
-    earlier, later = @counts.partition { |index, _| index <= boundary }
-    %w[input_tokens output_tokens cache_read_tokens].to_h do |key|
-      recorded = earlier.sum { |_, counts| counts[key].to_i }
-      baseline = [ @receipt&.fetch(key, nil).to_i, recorded ].max
-      [ key, baseline + later.sum { |_, counts| counts[key].to_i } ]
-    end
+    earlier, later = @counts.partition { |index, _| index <= boundary }.map { it.map(&:last) }
+    %w[input_tokens output_tokens cache_read_tokens thinking_tokens].filter_map do |key|
+      baseline = @receipt ? @receipt[key] : 0
+      next unless baseline && later.all? { it.key?(key) }
+
+      baseline = [ baseline, earlier.sum { it[key].to_i } ].max
+      [ key, baseline + later.sum { it.fetch(key) } ]
+    end.to_h
   end
 end

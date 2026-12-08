@@ -37,7 +37,7 @@ class AntigravityTest < Minitest::Test
       { "step_index" => 3, "type" => "GENERIC", "content" => "/app" },
       { "step_index" => 4, "type" => "GENERIC", "status" => "ERROR", "error" => "denied" },
       { "step_index" => 5, "type" => "ERROR_MESSAGE", "error" => "retry" },
-      { "step_index" => 6, "type" => "PLANNER_RESPONSE", "content" => "finished", "model" => "gemini", "input_tokens" => 4, "output_tokens" => 1 }
+      { "step_index" => 6, "type" => "PLANNER_RESPONSE", "content" => "finished", "model" => "gemini", "input_tokens" => 4, "cache_read_tokens" => 0, "output_tokens" => 1 }
     ], "streams" => [ [ update(1, receipt), update(1, receipt), update(1, receipt.transform_values { 0 }) ] ],
       "pricing" => { "gemini" => { "input" => 2, "output" => 8, "cached" => 1, "model" => "gemini", "registry" => "original" } })
     trajectory = AntigravityAgent::Trajectory.new(raw)
@@ -51,13 +51,26 @@ class AntigravityTest < Minitest::Test
     assert_equal steps[1][:tool_calls].map { it[:tool_call_id] }, steps[1].dig(:observation, :results).map { it[:source_call_id] }
     assert_equal [ "/app", "denied" ], steps[1].dig(:observation, :results).map { it[:content] }
     assert_equal [ 19, 3, 5, 2 ], trajectory.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps)
-    assert_in_delta 57 / 1_000_000.0, trajectory.usage.cost_usd, 1e-12
-    assert_equal "original", trajectory.usage.cost_source.registry
+    assert_in_delta 57 / 1_000_000.0, trajectory.usage.estimated_cost_usd, 1e-12
+  end
+
+  def test_long_context_prices_each_call
+    rates = { "input" => 1, "output" => 2, "long_context_threshold" => 100, "long_context" => { "input" => 3 } }
+    calls = [ 60, 110 ].map.with_index do |count, index|
+      { "type" => "PLANNER_RESPONSE", "step_index" => index, "input_tokens" => count, "cache_read_tokens" => 0, "output_tokens" => 5, "thinking_tokens" => 2 }
+    end
+    raw = checkpoint.merge("transcript" => calls, "pricing" => { "gemini" => rates })
+    trajectory = AntigravityAgent::Trajectory.new(raw)
+
+    assert_in_delta (60 + 110 * 3 + 10 * 2) / 1_000_000.0, trajectory.usage.estimated_cost_usd, 1e-12
+    assert_equal 4, trajectory.to_atif.dig(:final_metrics, :extra, :total_reasoning_tokens)
+    raw["streams"] = [ [ { "event" => "result", "result" => { "conversation_id" => ID, "usage" => { "input_tokens" => 180, "cache_read_tokens" => 0, "output_tokens" => 10 } } } ] ]
+    assert_nil AntigravityAgent::Trajectory.new(raw).usage.estimated_cost_usd
   end
 
   def test_cumulative_receipt_and_interrupted_resume
-    receipt = { "event" => "result", "result" => { "conversation_id" => ID, "usage" => { "input_tokens" => 40, "output_tokens" => 4 } } }
-    first = [ update(1, { "input_tokens" => 10, "output_tokens" => 1 }), receipt ]
+    receipt = { "event" => "result", "result" => { "conversation_id" => ID, "usage" => { "input_tokens" => 40, "cache_read_tokens" => 0, "output_tokens" => 4 } } }
+    first = [ update(1, { "input_tokens" => 10, "cache_read_tokens" => 0, "output_tokens" => 1 }), receipt ]
     next_step = update(3, { "input_tokens" => 7, "cache_read_tokens" => 5, "output_tokens" => 2 })
     raw = checkpoint.merge("streams" => [ first, [ next_step, next_step ] ])
     interrupted = AntigravityAgent::Trajectory.new(raw)
@@ -67,11 +80,23 @@ class AntigravityTest < Minitest::Test
 
     assert_equal [ 52, 6, 5, 2 ], interrupted.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps)
     assert_equal interrupted.usage, resumed.usage
-    assert_nil resumed.usage.cost_usd
+    assert_nil resumed.usage.estimated_cost_usd
 
-    transcript = [ { "step_index" => 1, "type" => "PLANNER_RESPONSE", "input_tokens" => 40, "output_tokens" => 4 } ]
+    transcript = [ { "step_index" => 1, "type" => "PLANNER_RESPONSE", "input_tokens" => 40, "cache_read_tokens" => 0, "output_tokens" => 4 } ]
     receipt_only = AntigravityAgent::Trajectory.new(checkpoint.merge("streams" => [ [ receipt ] ], "transcript" => transcript))
     assert_equal [ 40, 4, 1 ], receipt_only.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
+  end
+
+  def test_timeout_with_partial_stream_usage
+    raw = checkpoint.merge("streams" => [ [ update(1, { "output_tokens" => 7 }) ] ],
+                           "timing" => { "executor_elapsed_seconds" => @profile.timeout })
+    response = @agent.run(@task, TestEnvironment.new, history: JSON.generate(raw))
+    evidence = JSON.parse(response.raw_result)
+
+    assert_equal :agent_timeout, response.outcome.status
+    assert_equal [ nil, 7, nil, 1, nil ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps, :estimated_cost_usd)
+    assert_nil evidence.fetch("billed_cost_usd")
+    assert_equal response.usage, AntigravityAgent::Trajectory.new(evidence).usage
   end
 
   def test_native_recovery_files
@@ -93,15 +118,16 @@ class AntigravityTest < Minitest::Test
   end
 
   def test_recovered_response
-    first = { "step_index" => 1, "type" => "PLANNER_RESPONSE", "input_tokens" => 5, "output_tokens" => 1 }
+    first = { "step_index" => 1, "type" => "PLANNER_RESPONSE", "input_tokens" => 5, "cache_read_tokens" => 0, "output_tokens" => 1 }
     prior = checkpoint.merge("transcript" => [ first ])
     second = { "step_index" => 3, "type" => "PLANNER_RESPONSE", "content" => "finished" }
     events = [
       { "event" => "init", "conversation_id" => ID, "init" => { "permission_mode" => "proceed-in-sandbox" } },
-      update(3, { "input_tokens" => 7, "output_tokens" => 2 }),
+      update(3, { "input_tokens" => 7, "cache_read_tokens" => 0, "output_tokens" => 2 }),
       { "event" => "result", "result" => { "conversation_id" => ID, "status" => "SUCCESS" } }
     ]
     launch = nil
+    exit_code = 137
     session = AntigravityAgent::Session
     transcript = "#{session::CONFIG}/brain/#{ID}/.system_generated/logs/transcript_full.jsonl"
     files = { transcript => JSON.generate(second), "#{session::CONFIG}/conversations/#{ID}.db" => "SQLite format 3\0" }
@@ -111,8 +137,9 @@ class AntigravityTest < Minitest::Test
       output = case command
       when /realpath -e/ then "/app"
       when /agy --version/ then "1.5.25"
-      when /exec unshare/
+      when %r{exec /usr/bin/unshare}
         launch = [ command, timeout ]
+        code = exit_code
         events.map { JSON.generate(it) }.join("\n")
       when /find .*conversations/ then "#{ID}.db\n"
       when /find .*brain/ then ".system_generated/logs/transcript_full.jsonl\0"
@@ -138,6 +165,15 @@ class AntigravityTest < Minitest::Test
           assert_equal [ 12, 3, 2 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
           assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
 
+          receipt = events.pop
+          [ 124, 137 ].each do |code|
+            exit_code = code
+            interrupted = @agent.run(@task, env, history: JSON.generate(prior))
+            assert_equal :agent_error, interrupted.outcome.status
+            assert_includes interrupted.error, "no successful result (exit #{code})"
+            assert_equal response.usage, interrupted.usage
+          end
+          events << receipt
           files[transcript] = JSON.generate(first)
           stale = @agent.run(@task, env, history: JSON.generate(prior))
           assert_includes stale.error, "missing new model response"
@@ -148,18 +184,47 @@ class AntigravityTest < Minitest::Test
           events.first.fetch("init")["permission_mode"] = "request-review"
           unsafe = @agent.run(@task, env, history: JSON.generate(prior))
           assert_equal "antigravity: terminal sandbox unavailable", unsafe.error
-          assert_nil unsafe.raw_result
-          assert_nil unsafe.trajectory
+          assert_equal :environment_error, unsafe.outcome.status
+          evidence = JSON.parse(unsafe.raw_result)
+          refute evidence.key?("database")
+          assert_equal unsafe.usage, AntigravityAgent::Trajectory.new(evidence).usage
 
           assert_includes launch.first, "--sandbox"
           refute_includes launch.first, "--dangerously-skip-permissions"
           settings = JSON.parse(files.fetch("#{session::CONFIG}/settings.json"))
           assert_equal "proceed-in-sandbox", settings.fetch("toolPermission")
-          assert_equal %w[read_file(/app/) write_file(/app/)], settings.dig("permissions", "allow")
+          assert_equal %w[read_file(/app/) write_file(/app/) read_file(/opt/) read_url(*)], settings.dig("permissions", "allow")
+          assert_includes launch.first, "cd /app &&"
+          refute_includes launch.first, "--disable-slash-commands"
           assert_includes settings.dig("permissions", "deny"), "write_file(#{AntigravityAgent::STATE}/)"
         end
       end
     end
+  end
+
+  def test_delegated_conversations_are_counted_once_and_restored
+    child = "00000000-0000-4000-abcd-000000000001"
+    grandchild = "00000000-0000-4000-abcd-000000000002"
+    turn = { "type" => "PLANNER_RESPONSE", "step_index" => 1, "input_tokens" => 10, "cache_read_tokens" => 2, "output_tokens" => 3 }
+    delegate = lambda do |id|
+      [ turn.merge("tool_calls" => [ { "name" => "invoke_subagent", "args" => {} } ]),
+        { "type" => "GENERIC", "step_index" => 2, "content" => JSON.generate("conversationId" => id) } ]
+    end
+    inner = checkpoint.slice("database", "transcript").merge("transcript" => [ turn ])
+    raw = checkpoint.merge("transcript" => delegate.call(child),
+                           "subagents" => { child => inner.merge("transcript" => delegate.call(grandchild)), grandchild => inner })
+    trajectory = AntigravityAgent::Trajectory.new(raw)
+    atif = trajectory.to_atif
+
+    assert_empty ATIFSchema.errors(atif)
+    assert_equal [ 36, 9, 6, 3 ], trajectory.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps)
+    assert_equal 3, atif.dig(:final_metrics, :total_steps)
+    assert_equal child, atif.dig(:steps, 0, :observation, :results, 0, :subagent_trajectory_ref, 0, :trajectory_id)
+    env = TestEnvironment.new
+    AntigravityAgent::Session.new(env).prepare(nil, {}, prior: AntigravityAgent::Session.recover(JSON.generate(raw)))
+    [ ID, child, grandchild ].each { |id| assert_includes env.uploads.map(&:last), "#{AntigravityAgent::Session::CONFIG}/conversations/#{id}.db" }
+    raw.fetch("subagents").delete(grandchild)
+    assert AntigravityAgent::Trajectory.new(raw).usage.to_h.values.all?(&:nil?)
   end
 
   def test_exhausted_recovery
