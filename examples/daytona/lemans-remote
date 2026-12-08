@@ -9,7 +9,7 @@
 #
 #   Build the orchestrator image once per region and version of the local code:
 #
-#     exe/lemans-remote provision
+#     examples/daytona/lemans-remote provision
 #
 #   Fire-and-forget a bench run on remote Daytona sandboxes — one sandbox
 #   per task × model (--run-in-band for a single sandbox, --attempts N to
@@ -18,47 +18,48 @@
 #   and download into ./runs directly instead. Launches go out one at a
 #   time, --launch-interval seconds apart (default 3):
 #
-#     exe/lemans-remote run --bench ../ai-evals --task hello-world
-#     exe/lemans-remote run --bench ../ai-evals --model openrouter/z-ai/glm-5.2 --model openrouter/qwen/qwen3.5-coder --args="-k 2 -c 8"
+#     examples/daytona/lemans-remote run --bench ../ai-evals --task hello-world
+#     examples/daytona/lemans-remote run --bench ../ai-evals --model openrouter/z-ai/glm-5.2 --model openrouter/qwen/qwen3.5-coder --args="-k 2 -c 8"
 #
 #   Ship agent/backend plugins with -r FILE (run and restart): each file is
 #   uploaded and passed to the remote lemans as --require:
 #
-#     exe/lemans-remote run --bench ../ai-evals -r ./claude-code.rb --args="--agent claude-code" --env CLAUDE_CODE_OAUTH_TOKEN
+#     examples/daytona/lemans-remote run --bench ../ai-evals -r ./claude-code.rb --args="--agent claude-code" --env CLAUDE_CODE_OAUTH_TOKEN
 #
 #   Retry invalid local results (agent/infra errors, not negative rewards):
 #   launches one sandbox per invalid (task, model) group — a single retried
 #   attempt per task — and moves that result dir into runs/_trash; call again
 #   to retry the remaining invalid attempts of the same tasks:
 #
-#     exe/lemans-remote run --bench ../ai-evals --retry-runs=./runs
+#     examples/daytona/lemans-remote run --bench ../ai-evals --retry-runs=./runs
 #
 #   Restart local runs remotely, with the options of `lemans restart` — one
 #   sandbox per run (--run-in-band for a single sandbox, --sync to wait and
 #   download). The runs travel with the bench; the new runs come back via
 #   pull-runs (the shipped copies do not):
 #
-#     exe/lemans-remote restart --bench ../ai-evals runs/b/model/task__AbC1234 task__XyZ5678 --reverify
+#     examples/daytona/lemans-remote restart --bench ../ai-evals runs/b/model/task__AbC1234 task__XyZ5678 --reverify
 #
 #   Then watch, fetch, and clean up:
 #
-#     exe/lemans-remote status [--history] [--running | --complete] [-W [INTERVAL]]
-#     exe/lemans-remote logs RUN_ID [--tail N]
-#     exe/lemans-remote pull-runs [RUN_ID ...] [--match SUBSTR] [--all] [--dry-run]
-#     exe/lemans-remote drop-orphans [--min-age 10m]
-#     exe/lemans-remote clobber RUN_ID ... | --all | --stopped
-#     exe/lemans-remote snapshots
-#     exe/lemans-remote deprovision [--name IMAGE]
+#     examples/daytona/lemans-remote status [--history] [--running | --complete] [-W [INTERVAL]]
+#     examples/daytona/lemans-remote logs RUN_ID [--tail N]
+#     examples/daytona/lemans-remote pull-runs [RUN_ID ...] [--match SUBSTR] [--all] [--dry-run]
+#     examples/daytona/lemans-remote drop-orphans [--min-age 10m]
+#     examples/daytona/lemans-remote clobber RUN_ID ... | --all | --stopped
+#     examples/daytona/lemans-remote snapshots
+#     examples/daytona/lemans-remote deprovision [--name IMAGE]
 #
 #   Credentials come from the host ENV: DAYTONA_API_KEY (or DAYTONA_TOKEN), every
 #   provider key RubyLLM reads (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ...),
 #   LEMANS_PROVIDER_ORDER (or OPENROUTER_PROVIDER_ORDER);
 #   forward extras with --env KEY.
 
-lib_path = File.expand_path("../lib", __dir__)
+lib_path = File.expand_path("../../lib", __dir__)
 $LOAD_PATH.unshift(lib_path) unless $LOAD_PATH.include?(lib_path)
 
 require "lemans"
+require_relative "../daytona"
 require "digest"
 require "faraday"
 require "faraday/multipart"
@@ -81,11 +82,15 @@ module LemansRemote # :nodoc: all
   STARTED_AT_LABEL = "lemans-remote/started-at"
   HELPER_LABEL = "lemans-remote-helper"
 
-  ROOT = File.expand_path("..", __dir__)
+  ROOT = File.expand_path("../..", __dir__)
+  COMMAND = $PROGRAM_NAME.shellescape
   BASE_IMAGE = "ruby:3.4-slim"
+  REMOTE_DAYTONA = "/opt/lemans/examples/daytona.rb"
+  REMOTE_DEFAULTS = "/opt/lemans-remote-defaults.rb"
   SETUP_COMMANDS = [
     "apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*",
     "gem install --no-document /tmp/lemans.gem && rm /tmp/lemans.gem",
+    'ln -s "$(gem contents lemans --show-install-dir)" /opt/lemans',
     "lemans version"
   ].freeze
 
@@ -110,7 +115,7 @@ module LemansRemote # :nodoc: all
 
   def self.remote_require(path) = "#{REMOTE_REQUIRES_DIR}/#{File.basename(path)}"
 
-  def self.require_args(paths) = paths.flat_map { [ "--require", remote_require(it) ] }
+  def self.require_args(paths) = [ REMOTE_DEFAULTS, *paths.map { remote_require(it) } ].flat_map { [ "--require", it ] }
 
   def self.search(collection, **filters)
     results = []
@@ -177,7 +182,8 @@ module LemansRemote # :nodoc: all
     def name
       @name ||= begin
         runtime = Lemans::Config::TreeDigest.call(File.join(ROOT, "lib"))
-        files = %w[lemans.gemspec exe/lemans exe/lemans-remote exe/lemans-viewer]
+        files = %w[lemans.gemspec exe/lemans exe/lemans-viewer examples/daytona/lemans-remote]
+        files += Dir["examples/daytona.rb", "examples/daytona/*.rb", base: ROOT]
         recipe = [ runtime, client.region, *files.map { |path| Digest::SHA256.file(File.join(ROOT, path)).hexdigest } ].join("\n")
         "lemans-remote-#{Lemans::VERSION.tr(".", "-")}-#{Digest::SHA256.hexdigest(recipe)[0, 12]}"
       end
@@ -249,8 +255,20 @@ module LemansRemote # :nodoc: all
         output, status = Open3.capture2e(Gem.ruby, "-S", "gem", "build", "lemans.gemspec", "--output", package, chdir: ROOT)
         raise "could not package lemans: #{output}" unless status.success?
 
+        defaults = Pathname(dir).join(File.basename(REMOTE_DEFAULTS))
+        defaults.write(<<~RUBY)
+          require "#{REMOTE_DAYTONA}"
+
+          Lemans::Config::Environment.prepend(Module.new do
+            def initialize
+              super
+              self.backend = "daytona"
+            end
+          end)
+        RUBY
         dockerfile = Pathname(dir).join("Dockerfile")
-        dockerfile.write([ "FROM #{BASE_IMAGE}", "COPY lemans.gem /tmp/lemans.gem", *SETUP_COMMANDS.map { "RUN #{it}" } ].join("\n") + "\n")
+        dockerfile.write([ "FROM #{BASE_IMAGE}", "COPY lemans.gem /tmp/lemans.gem", "COPY #{defaults.basename} #{REMOTE_DEFAULTS}",
+                           *SETUP_COMMANDS.map { "RUN #{it}" } ].join("\n") + "\n")
         logger&.call("Submitting #{name} to Daytona\n")
         Daytona::BuildContext.new(dockerfile).with_archive do |file|
           context = Faraday::Multipart::FilePart.new(file, "application/x-tar", "context.tar")
@@ -628,7 +646,7 @@ module LemansRemote # :nodoc: all
         submitted = false if e.status && e.status.between?(400, 499) && e.status != 408
         raise unless submitted
 
-        raise "could not confirm launch of #{@run_id}: #{e.message}. Check lemans-remote status --history before retrying"
+        raise "could not confirm launch of #{@run_id}: #{e.message}. Check #{COMMAND} status --history before retrying"
       ensure
         teardown(sandbox) unless submitted
       end
@@ -788,6 +806,7 @@ module LemansRemote # :nodoc: all
           write_manifest("status" => status, "exit_code" => exit_code, "finished_at" => Time.now.utc.iso8601)
           begin
             require "lemans"
+            require "#{REMOTE_DAYTONA}"
             client = Lemans::Environments::Daytona.client
             path = "sandboxes/\#{META.fetch('sandbox_id')}"
             labels = {
@@ -887,6 +906,7 @@ module LemansRemote # :nodoc: all
 
     check_unknown_options!
 
+    def self.basename = COMMAND
     def self.exit_on_failure? = true
 
     class_option :cpus, type: :numeric, default: 2, desc: "Orchestrator vCPUs"
@@ -954,7 +974,7 @@ module LemansRemote # :nodoc: all
       raise Thor::Error, "lemans-remote: no such task(s): #{unknown.join(", ")}" if unknown.any?
 
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `#{COMMAND} provision` first" unless provisioner.provisioned?
 
       attempts = options[:attempts].to_i
       raise Thor::Error, "lemans-remote: --attempts must be at least 1" if attempts < 1
@@ -978,7 +998,7 @@ module LemansRemote # :nodoc: all
         batch, job_models, attempt, group = jobs.first
         exit_code = launch_batch(bench, batch, job_models, provisioner, attempt:)
         finish_retry(planner, [ group ]) if group
-        say_status :detached, "`lemans-remote status` to watch, `lemans-remote pull-runs` to fetch results" unless options[:sync]
+        say_status :detached, "`#{COMMAND} status` to watch, `#{COMMAND} pull-runs` to fetch results" unless options[:sync]
         exit exit_code unless exit_code.zero?
         return
       end
@@ -991,7 +1011,7 @@ module LemansRemote # :nodoc: all
       say_status :fanout, "#{jobs.size} sandboxes, #{fanout}, one every #{options[:launch_interval]}s"
       failures, retried = launch_batches(bench, jobs, provisioner)
       finish_retry(planner, retried) if retry_groups
-      say_status :detached, "`lemans-remote status` to watch, `lemans-remote pull-runs` to fetch results"
+      say_status :detached, "`#{COMMAND} status` to watch, `#{COMMAND} pull-runs` to fetch results"
       raise Thor::Error, "lemans-remote: failed to launch: #{failures.join("; ")}" if failures.any?
     rescue Lemans::ConfigError, RuntimeError => e
       raise Thor::Error, "lemans-remote: #{e.message}"
@@ -1038,7 +1058,7 @@ module LemansRemote # :nodoc: all
                                              allow_scored: options[:allow_scored]).attempts
 
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `#{COMMAND} provision` first" unless provisioner.provisioned?
 
       jobs = options[:sync] || options[:run_in_band] ? [ sources ] : sources.map { [ it ] }
       Vault.ensure unless options[:sync]
@@ -1055,7 +1075,7 @@ module LemansRemote # :nodoc: all
         failures << "#{job.map(&:id).join(",")} (#{e.message})"
       end
 
-      say_status :detached, "`lemans-remote status` to watch, `lemans-remote pull-runs` to fetch results" unless options[:sync]
+      say_status :detached, "`#{COMMAND} status` to watch, `#{COMMAND} pull-runs` to fetch results" unless options[:sync]
       raise Thor::Error, "lemans-remote: failed to launch: #{failures.join("; ")}" if failures.any?
     rescue Lemans::ConfigError, RuntimeError => e
       raise Thor::Error, "lemans-remote: #{e.message}"
@@ -1239,14 +1259,14 @@ module LemansRemote # :nodoc: all
       end
 
       if rows.empty?
-        say "no lemans-remote images — run `lemans-remote provision` first"
+        say "no lemans-remote images — run `#{COMMAND} provision` first"
         return
       end
 
       rows.sort_by! { it[3].to_s }
       rows.reverse!
       print_table([ %w[image state region created note] ] + rows)
-      say "delete old ones with `lemans-remote deprovision --name IMAGE`"
+      say "delete old ones with `#{COMMAND} deprovision --name IMAGE`"
     rescue Lemans::ConfigError, RuntimeError => e
       raise Thor::Error, "lemans-remote: #{e.message}"
     end
@@ -1393,7 +1413,7 @@ module LemansRemote # :nodoc: all
       ).call
     end
 
-    def requires = (options[:require] || []).map { File.expand_path(it) }
+    def requires = (options[:require] || []).map { File.expand_path(it) } - [ File.join(ROOT, "examples/daytona.rb") ]
 
     # The remote copies share one directory, by file name
     def load_requires!
@@ -1435,7 +1455,7 @@ module LemansRemote # :nodoc: all
 
     def with_vault(&block)
       provisioner = build_provisioner
-      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `lemans-remote provision` first" unless provisioner.provisioned?
+      raise Thor::Error, "lemans-remote: image #{provisioner.name} is not ready — run `#{COMMAND} provision` first" unless provisioner.provisioned?
 
       vault = VaultClient.new(provisioner)
       vault.with_helper { |sandbox| block.call(vault, sandbox) }

@@ -14,9 +14,10 @@ lemans -r $(gem contents lemans --show-install-dir)/examples/unikraft.rb ...
 
 ## Backends
 
-- [Daytona](daytona.rb) runs Linux microVMs on Daytona v2. Set `DAYTONA_API_KEY` or `DAYTONA_TOKEN` to your project API key. For JWT authentication, set `DAYTONA_JWT_TOKEN` and `DAYTONA_PROJECT_ID`.
-- [Unikraft Cloud](unikraft.rb) runs Linux microVMs with the [Unikraft Cloud Ruby SDK](https://github.com/unikraft-cloud/ruby-sdk). Include `unikraft-cloud` in your bundle and set `UNIKRAFT_API_KEY` or `UKC_TOKEN`. Dockerfile builds also need the `unikraft` CLI and local BuildKit.
 - [Apple Container](apple-container.rb) runs local Linux microVMs on macOS.
+- [Unikraft Cloud](unikraft.rb) runs Linux microVMs with the [Unikraft Cloud Ruby SDK](https://github.com/unikraft-cloud/ruby-sdk). Include `unikraft-cloud` in your bundle and set `UNIKRAFT_API_KEY` or `UKC_TOKEN`. Dockerfile builds also need the `unikraft` CLI and local BuildKit.
+- [Daytona](daytona.rb) runs Linux microVMs on Daytona v2. Set `DAYTONA_API_KEY` or `DAYTONA_TOKEN` to your project API key. For JWT authentication, set `DAYTONA_JWT_TOKEN` and `DAYTONA_PROJECT_ID`. There's also a [remote launcher](daytona/lemans-remote) that schedules runs and retrieves their results. You can run it with `$(gem contents lemans --show-install-dir)/examples/daytona/lemans-remote`.
+
 
 ## Agents
 

@@ -2,6 +2,7 @@
 
 - Verification runs in a fresh environment, separate from the agent's sandbox.
 - Docker is now the default sandbox backend. Load the Daytona v2 Linux microVM backend with `-r ./examples/daytona.rb` and select it with `--backend daytona`.
+- The Daytona launcher moved to `examples/daytona/lemans-remote`. Invoke it by path.
 
 ## [1.6.0] - 2026-11-03
 

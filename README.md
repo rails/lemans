@@ -399,14 +399,10 @@ $ miniswen --model 'openrouter/openai/gpt-5.6-luna' --prompt 'Write hello-world 
 
 Currently, it's a one-shot agent that doesn't ask any questions. It's mostly useful for playing with eval ideas before encoding them as lemans tasks.
 
-## More tools: lemans-remote and lemans-viewer
+## More tools
 
-The gem also ships two convenient (and 100% AI-maintained) CLIs:
+The gem also ships `lemans-viewer`, a web UI for browsing trial results (if you still need a pair of human eyes to look at them).
 
-- `lemans-remote`: scale `lemans run`-s horizontally using Daytona sandboxes; schedule tasks and pull results later
-- `lemans-viewer`: a web UI for browsing trial results (if you still need a pair of human eyes to look at them)
-
-`lemans-remote provision` builds a Daytona v2 image with your local copy of lemans. Run it again after changing the harness. Each remote run gets its own Linux microVM. Background runs archive their logs and results to the shared `lemans-remote-runs` bucket volume before deleting the VM. Use `lemans-remote status --history` and `lemans-remote pull-runs` to access completed runs, including archives on an imported v0 volume. The launcher automatically loads the packaged Daytona example and uses it as the default eval backend.
 
 ## Development
 
