@@ -2,7 +2,7 @@
 
 require "test_helper"
 require "open3"
-require_relative "../codex"
+require_relative "../../examples/codex"
 
 class CodexAgentTest < Minitest::Test
   include BenchFixture

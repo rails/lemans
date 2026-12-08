@@ -1,16 +1,22 @@
 # Example lemans extensions
 
-From the lemans checkout, load extensions with `-r` before `run`. Select them with `--agent` and `--backend`.
+Load extensions with `-r` before `run`. Select them with `--agent` and `--backend`.
 
 ```sh
-lemans -r ./examples/unikraft.rb -r ./examples/claude-code.rb run \
+lemans -r ./unikraft.rb -r ./claude-code.rb run \
   --bench ./my-bench --backend unikraft --agent claude-code --model claude-sonnet-5-5
+```
+
+With an installed lemans gem, you can load existing examples this way:
+```sh
+lemans -r $(gem contents lemans --show-install-dir)/examples/unikraft.rb ...
 ```
 
 ## Backends
 
+- [Daytona](daytona.rb) runs Linux microVMs on Daytona v2. Set `DAYTONA_API_KEY` or `DAYTONA_TOKEN` to your project API key. For JWT authentication, set `DAYTONA_JWT_TOKEN` and `DAYTONA_PROJECT_ID`.
 - [Unikraft Cloud](unikraft.rb) runs Linux microVMs with the [Unikraft Cloud Ruby SDK](https://github.com/unikraft-cloud/ruby-sdk). Include `unikraft-cloud` in your bundle and set `UNIKRAFT_API_KEY` or `UKC_TOKEN`. Dockerfile builds also need the `unikraft` CLI and local BuildKit.
-- [Apple Container](apple-container.rb) runs Linux VMs on macOS.
+- [Apple Container](apple-container.rb) runs local Linux microVMs on macOS.
 
 ## Agents
 

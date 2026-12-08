@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+#   lemans -r ./examples/daytona.rb run --backend daytona
+
 require "concurrent"
 require "securerandom"
 require "tempfile"
@@ -157,3 +159,10 @@ module Lemans
     end
   end
 end
+
+require_relative "daytona/build_context"
+require_relative "daytona/client"
+require_relative "daytona/image_store"
+require_relative "daytona/shell"
+
+Lemans::Environments.register("daytona", Lemans::Environments::Daytona)

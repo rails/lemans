@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require_relative "../unikraft"
+require_relative "../../examples/unikraft"
 
 class UnikraftEnvironmentTest < Minitest::Test
   def environment(policy)

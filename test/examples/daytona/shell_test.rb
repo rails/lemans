@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require_relative "../../../examples/daytona"
 
 class ShellTest < Minitest::Test
   def test_exec_with_env_and_inline_output

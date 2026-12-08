@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require_relative "../claude-code"
+require_relative "../../examples/claude-code"
 
 class ClaudeCodeTest < Minitest::Test
   include BenchFixture

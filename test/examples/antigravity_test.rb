@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require_relative "../antigravity"
-require_relative "../unikraft"
+require_relative "../../examples/antigravity"
+require_relative "../../examples/unikraft"
 
 class AntigravityTest < Minitest::Test
   include BenchFixture

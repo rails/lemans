@@ -1,7 +1,7 @@
 ## [Unreleased]
 
 - Verification runs in a fresh environment, separate from the agent's sandbox.
-- Migrated Daytona environment to *Daytona v2* to run evals in Linux microVMs.
+- Docker is now the default sandbox backend. Load the Daytona v2 Linux microVM backend with `-r ./examples/daytona.rb` and select it with `--backend daytona`.
 
 ## [1.6.0] - 2026-11-03
 

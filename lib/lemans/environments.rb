@@ -4,7 +4,7 @@ module Lemans
   # The backends `lemans run --backend` can name, and the one place a name
   # becomes a class. An unknown backend fails as a config mistake.
   module Environments
-    BACKENDS = { "daytona" => "Daytona", "docker" => "Docker" }.freeze
+    BACKENDS = { "docker" => "Docker" }.freeze
 
     @registered = {}
 

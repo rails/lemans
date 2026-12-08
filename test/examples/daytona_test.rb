@@ -1,11 +1,12 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require_relative "../../examples/daytona"
 require "json"
 require "open3"
 
 class DaytonaEnvironmentTest < Minitest::Test
-  Backend = Lemans::Environments::Daytona
+  Backend = Lemans::Environments.lookup("daytona")
 
   def test_vm_create_replay_and_cleanup
     stubs = Faraday::Adapter::Test::Stubs.new

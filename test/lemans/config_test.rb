@@ -24,8 +24,17 @@ class ConfigTest < Minitest::Test
     assert_empty config.models
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
-    assert_equal "daytona", config.backend
     assert_empty config.tasks
+  end
+
+  def test_backend_precedence
+    assert_equal "docker", Lemans::Config.new.backend
+
+    environment = Lemans::Config::Environment.from_config("backend" => "bench-backend")
+    config = Lemans::Config.new(environment:)
+    assert_equal "bench-backend", config.backend
+    config.load_options(backend: "cli-backend")
+    assert_equal "cli-backend", config.backend
   end
 
   def test_tasks
