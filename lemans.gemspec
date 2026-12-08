@@ -31,7 +31,6 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency "concurrent-ruby", "~> 1.3"
   spec.add_dependency "csv", "~> 3.3"
-  spec.add_dependency "daytona", "~> 0.203"
   spec.add_dependency "faraday", "~> 2.14", ">= 2.14.4"
   spec.add_dependency "faraday-multipart", "~> 1.1"
   spec.add_dependency "rack", "~> 3.1"
