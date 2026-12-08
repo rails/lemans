@@ -204,6 +204,22 @@ class MiniswenCLITest < Minitest::Test
     end
   end
 
+  def test_accounting_error_preserves_the_priced_call
+    stub_llm({ cmd: "true", reported_cost: 0.003 }, SUBMIT)
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "result.json")
+      assert_raises(Miniswen::AccountingError) do
+        run_cli("-q", "--no-refresh-registry", "--max-cost=1", "--results-path=#{path}", "-m", "test-unpriced", "-p", "task")
+      end
+
+      result = JSON.parse(File.read(path))
+      assert_equal "error", result.fetch("status")
+      assert_nil result.fetch("list_cost_usd")
+      assert_nil result.fetch("billed_cost_usd")
+      assert_in_delta 0.003, result.fetch("messages").filter_map { it["metrics"] }.first.fetch("billed_cost_usd")
+    end
+  end
+
   def test_a_crashed_run_still_writes_the_results_and_trajectory_files
     Dir.mktmpdir do |dir|
       results = File.join(dir, "result.json")

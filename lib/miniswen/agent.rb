@@ -162,8 +162,8 @@ module Miniswen
 
     Result = Data.define(:status, :submission, :messages, :steps, :cost_source,
                          :input_tokens, :output_tokens, :cached_tokens, :thinking_tokens,
-                         :error, :cache_id, :list_cost_usd, :billed_cost_usd) do
-      def initialize(cache_id: nil, list_cost_usd: nil, billed_cost_usd: nil, **attributes) = super
+                         :error, :cache_id, :list_cost_usd, :billed_cost_usd, :cache_write_tokens) do
+      def initialize(cache_id: nil, list_cost_usd: nil, billed_cost_usd: nil, cache_write_tokens: nil, **attributes) = super
 
       def success? = status == :submitted
 
@@ -181,6 +181,7 @@ module Miniswen
                                                 priced_as: source[:priced_as], registry: source[:registry]),
           input_tokens: data[:input_tokens], output_tokens: data[:output_tokens],
           cached_tokens: data[:cached_tokens], thinking_tokens: data[:thinking_tokens],
+          cache_write_tokens: data[:cache_write_tokens],
           list_cost_usd: data[:list_cost_usd], billed_cost_usd: data[:billed_cost_usd],
           error: data[:error], cache_id: data[:cache_id]
         )
@@ -280,7 +281,7 @@ module Miniswen
       Result.new(
         status: :error, submission: nil, messages: @messages || [], steps: @steps.to_i,
         error: error, cache_id:, cost_source:, list_cost_usd: @list_cost, billed_cost_usd: @billed_cost,
-        **(@totals || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 })
+        **(@totals || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 })
       )
     end
 
@@ -311,7 +312,7 @@ module Miniswen
 
       @steps = 0
       @list_cost = @billed_cost = @cost = 0.0
-      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 }
+      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 }
       @started_at = @clock.call
     end
 
@@ -323,8 +324,8 @@ module Miniswen
       @list_cost = history.list_cost_usd
       @billed_cost = history.billed_cost_usd
       @cost = @billed_cost || @list_cost
-      @totals = { input_tokens: history.input_tokens.to_i, output_tokens: history.output_tokens.to_i,
-                  cached_tokens: history.cached_tokens.to_i, thinking_tokens: history.thinking_tokens.to_i }
+      @totals = { input_tokens: history.input_tokens, output_tokens: history.output_tokens,
+                  cached_tokens: history.cached_tokens, thinking_tokens: history.thinking_tokens, cache_write_tokens: history.cache_write_tokens }
       @started_at = @clock.call - elapsed(history.messages)
       raise AccountingError, "cannot enforce cost_limit without a billed or estimated total for the prior session" if max_cost && @cost.nil?
     end
@@ -365,7 +366,7 @@ module Miniswen
     def next_actions
       response = complete(@messages)
       @steps += 1
-      @totals.each_key { @totals[it] += response[it].to_i }
+      @totals.each_key { @totals[it] = @totals[it] && response[it] && @totals[it] + response[it] }
       track_cost(response)
 
       entry = { role: "assistant", timestamp: Time.now.utc.iso8601, content: response[:content].to_s,
@@ -447,11 +448,11 @@ module Miniswen
 
     def metrics_from(response)
       {
-        prompt_tokens: response[:input_tokens].to_i,
-        completion_tokens: response[:output_tokens].to_i,
-        cached_tokens: response[:cached_tokens].to_i,
+        prompt_tokens: response[:input_tokens],
+        completion_tokens: response[:output_tokens],
+        cached_tokens: response[:cached_tokens],
         thinking_tokens: response[:thinking_tokens].to_i,
-        list_cost_usd: response[:list_cost_usd], billed_cost_usd: response[:billed_cost_usd]
+        list_cost_usd: response[:list_cost_usd], billed_cost_usd: response[:billed_cost_usd], cache_write_tokens: response[:cache_write_tokens]
       }
     end
 
@@ -606,6 +607,7 @@ module Miniswen
       raise InfrastructureError, "miniswen: #{@model} returned an empty completion" if response.nil?
 
       tokens = response.tokens
+      metered_input = [ tokens.input, tokens.cache_read, tokens.cache_write ].compact
       if local?
         list_cost_usd = 0.0
       elsif info && tokens.input && tokens.output && !tokens.server_tool_use&.any?
@@ -623,10 +625,11 @@ module Miniswen
         refused: response.content_filtered?,
         # ruby_llm's input_tokens is the cache-miss remainder only; the
         # convention counts the whole prompt, cached and cache-write included.
-        input_tokens: tokens.input.to_i + tokens.cache_read.to_i + tokens.cache_write.to_i,
-        output_tokens: tokens.output.to_i,
-        cached_tokens: tokens.cache_read.to_i,
-        thinking_tokens: tokens.thinking.to_i,
+        input_tokens: (metered_input.sum if metered_input.any?),
+        output_tokens: tokens.output,
+        cached_tokens: (tokens.cache_read.to_i if metered_input.any?),
+        cache_write_tokens: tokens.cache_write,
+        thinking_tokens: tokens.thinking,
         list_cost_usd:,
         billed_cost_usd: tokens.reported_cost,
         provider: response.raw&.body&.dig("provider")

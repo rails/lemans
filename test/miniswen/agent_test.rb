@@ -211,6 +211,18 @@ class MiniswenAgentTest < Minitest::Test
     assert_nil result.list_cost_usd
   end
 
+  def test_cache_write_usage
+    stub_llm({ cmd: "true", cache_write_tokens: 7 }, "true", { **SUBMIT, cache_write_tokens: 0 })
+    result = agent.run("task")
+
+    turns = result.messages.filter_map { it[:metrics] }
+    assert_equal [ 7, nil, 0 ], turns.map { it[:cache_write_tokens] }
+    assert_nil result.cache_write_tokens
+
+    stub_llm(SUBMIT, cache_write_tokens: 0)
+    assert_equal 0, agent.run("task").cache_write_tokens
+  end
+
   def test_an_unpriced_completion_under_a_cost_ceiling_stops_the_spend_immediately
     build_agent(model: "test-unpriced", max_cost: 5.0)
     stub_llm("true")
@@ -256,6 +268,19 @@ class MiniswenAgentTest < Minitest::Test
 
     assert_nil result.billed_cost_usd
     assert_in_delta 0.02, result.list_cost_usd
+  end
+
+  def test_discounted_calls_count_at_the_billed_price
+    build_agent(max_cost: 0.015)
+    stub_llm("true", "true", SUBMIT, reported_cost: 0)
+    result = agent.run("task")
+
+    assert_equal :submitted, result.status
+    assert_equal 3, result.steps
+    raw = JSON.parse(JSON.generate(result.to_h))
+    refute_includes raw, "cost_usd"
+    assert_in_delta 0.03, raw.fetch("list_cost_usd")
+    assert_equal 0.0, raw.fetch("billed_cost_usd")
   end
 
   def test_the_result_round_trips_through_json
