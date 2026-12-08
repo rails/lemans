@@ -15,7 +15,7 @@ class CLIReportTest < Minitest::Test
     result.phase_started(:agent, started)
     result.phase_finished(:agent, started + duration)
 
-    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, cost_usd: cost, cost_source: nil, **tokens)
+    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, cost_usd: cost, billed_cost_usd: nil, **tokens)
     result.completed!(Lemans::Result::Outcome.new(outcome, detail), usage)
     result.graded!(reward, credit:) unless reward.nil?
     store.save(result)
@@ -45,7 +45,7 @@ class CLIReportTest < Minitest::Test
 
       solved = rows.find { it.include?("hello-world__aaa") }
 
-      # Tokens sum input and output, leaving cache reads out.
+      # Tokens sum the whole prompt and completion.
       assert_equal "1.0K", solved[rows.first.index("tokens")]
       assert_equal "1", solved[rows.first.index("credit")]
       assert_equal "10s", solved[rows.first.index("duration")]
@@ -65,6 +65,17 @@ class CLIReportTest < Minitest::Test
       assert_equal "-", invalid[rows.first.index("tokens")]
       assert_includes report.summary_lines.join("\n"), "3 trials: 2 scored, 1 invalid, 1 solved (50%) · credit 0.70"
     end
+  end
+
+  def test_partial_token_counts
+    result = Lemans::Result.new(task: "hello-world", agent: "miniswen", model: "test")
+    usage = Lemans::Result::Usage.zero
+    totals = [ [ nil, 20 ], [ 10, nil ], [ 0, 0 ], [ 10, 20 ] ].map do |input, output|
+      result.completed!(:completed, usage.with(input_tokens: input, output_tokens: output))
+      Lemans::CLI::Report.row_from(result)[:tokens]
+    end
+
+    assert_equal [ nil, nil, 0, 30 ], totals
   end
 
   def test_the_credit_column_appears_only_once_a_credit_differs_from_its_reward

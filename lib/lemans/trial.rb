@@ -108,7 +108,7 @@ module Lemans
           response.artifacts.each { |path, contents| store&.save_artifact(result, contents, path: with_step_index(path)) }
 
           if response.error?
-            result.failed!(:agent_error, response.error)
+            result.failed!(response.outcome.status, response.error)
             salvage_patch!
             return result
           end
@@ -335,13 +335,13 @@ module Lemans
 
     def check_cost_limit!
       limit = config.agent.cost_limit
-      cost = result.usage&.cost_usd
+      usage = result.usage
+      cost = usage.billed_cost_usd || usage.cost_usd
       return unless limit && cost && result.scored? && cost > limit
 
-      result.completed!(
-        Result::Outcome.new(:cost_ceiling_reached, format("spent $%<cost>.4f against a $%<limit>.4f limit", cost:, limit:)),
-        result.usage
-      )
+      detail = format("spent $%<cost>.4f against a $%<limit>.4f limit", cost:, limit:)
+      detail = "estimated #{detail}" if usage.billed_cost_usd.nil?
+      result.completed!(Result::Outcome.new(:cost_ceiling_reached, detail), usage)
     end
 
     def phase(name, started_at: nil)

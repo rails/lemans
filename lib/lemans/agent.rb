@@ -9,7 +9,12 @@ module Lemans
     # extra artifacts (file name => contents) are optional — the trial persists
     # them, agents only carry them.
     Response = Data.define(:outcome, :usage, :trajectory, :error, :raw_result, :artifacts) do
-      def initialize(outcome: nil, usage: nil, trajectory: nil, error: nil, raw_result: nil, artifacts: {}) = super
+      def initialize(outcome:, usage:, trajectory: nil, error: nil, raw_result: nil, artifacts: {})
+        raise ArgumentError, "outcome must be a Result::Outcome" unless outcome.is_a?(Result::Outcome)
+        raise ArgumentError, "usage is required" if usage.nil?
+
+        super
+      end
 
       def error? = !error.nil?
     end

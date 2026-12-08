@@ -169,6 +169,7 @@ class TrialTest < Minitest::Test
     assert_equal :environment_error, result.status
     assert_predicate result, :invalid?
     assert_nil result.reward
+    assert_equal Lemans::Result::Usage.zero, result.usage
   end
 
   def test_a_solution_that_fails_is_an_agent_error_and_the_sandbox_still_stops
@@ -199,6 +200,21 @@ class TrialTest < Minitest::Test
 
     assert_equal :accounting_error, result.status
     assert_includes store.files.keys, "agent.patch"
+  end
+
+  def test_the_cost_limit_uses_billed_cost_and_labels_an_estimate
+    task = load_task
+    task.config.agent.cost_limit = 1.0
+    agent = Lemans::Agents::Nop.new(profile: task.config.agent)
+    run = lambda do |billed|
+      usage = Lemans::Result::Usage.zero.with(cost_usd: 2.0, billed_cost_usd: billed)
+      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage:)
+      agent.stub(:run, response) { run_trial(task, agent:, environment: sandbox) }
+    end
+
+    assert_equal "spent $1.5000 against a $1.0000 limit", run.call(1.5).detail
+    assert_equal "estimated spent $2.0000 against a $1.0000 limit", run.call(nil).detail
+    assert_equal :completed, run.call(0.0).status
   end
 
   def test_a_sandbox_that_dies_while_verifying_is_a_verifier_error
@@ -235,10 +251,32 @@ class TrialTest < Minitest::Test
 
     assert_equal :harness_crash, result.status
     assert_match(/RuntimeError: the harness tripped/, result.detail)
+
+    agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+    agent.define_singleton_method(:run) { |*| raise "lost the usage report" }
+    crashed = run_trial(agent:, environment: sandbox)
+
+    assert_equal :harness_crash, crashed.status
+    assert_equal Lemans::Result::Usage.zero, crashed.usage
   end
 
   def test_an_unknown_agent_is_the_authors_bug_not_an_outcome
     assert_raises(Lemans::ConfigError) { build_trial(sandbox, agent: "gpt-2") }
+  end
+
+  def test_usage_after_a_failed_step
+    with_multistep_task do |task|
+      first = Lemans::Result::Usage.zero.with(input_tokens: 100, steps: 1)
+      replies = [ Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: first),
+                  Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:agent_error), error: "interrupted", usage: first.with(input_tokens: 40)) ]
+      agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+      agent.define_singleton_method(:run) { |*| replies.shift }
+      result = run_trial(task, agent:, environment: sandbox)
+
+      assert_equal :agent_error, result.status
+      assert_equal [ first ], result.steps.map(&:usage)
+      assert_equal first, result.usage
+    end
   end
 
   def test_a_multistep_trial_verifies_each_step_and_compiles_the_result
@@ -323,15 +361,16 @@ class TrialTest < Minitest::Test
     end.new
     agent = Lemans::Agents::Nop.new(profile: load_config.agent)
     agent.define_singleton_method(:run) do |_task, _environment, **|
-      Lemans::Agent::Response.new(error: "the model went away", trajectory:, raw_result: '{"status":"error"}',
+      Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:environment_error), usage: Lemans::Result::Usage.zero,
+                                  error: "terminal sandbox unavailable", trajectory:, raw_result: '{"status":"error"}',
                                   artifacts: { "session.jsonl" => "{}\n" })
     end
 
     store = TestStore.new
     result = run_trial(load_task, agent:, environment: sandbox, store:)
 
-    assert_equal :agent_error, result.status
-    assert_equal "the model went away", result.detail
+    assert_equal :environment_error, result.status
+    assert_equal "terminal sandbox unavailable", result.detail
     assert_equal result.id, trajectory.session_id
     assert_includes store.files.keys, "trajectory.json"
     assert_includes store.files.keys, "agent.patch"

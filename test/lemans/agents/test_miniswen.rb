@@ -43,6 +43,8 @@ class MiniswenAdapterTest < Minitest::Test
     response = agent.run(task, FakeEnv.new)
 
     assert_predicate response, :error?
+    assert_predicate response.outcome, :agent_error?
+    assert_equal Lemans::Result::Usage.zero, response.usage
     assert_includes response.error, "SSL_connect"
     response.trajectory.session_id = "test-session"
     trajectory = JSON.parse(JSON.generate(response.trajectory.to_atif))
@@ -61,24 +63,37 @@ class MiniswenAdapterTest < Minitest::Test
 
     assert_equal "step_limit", JSON.parse(first.raw_result)["status"]
 
-    stub_llm(SUBMIT)
+    stub_llm(SUBMIT, reported_cost: 0.0)
     profile.step_limit = 5
     resumed = Lemans::Agents.build("miniswen", profile:, model: "test").run(task, FakeEnv.new, history: first.raw_result)
 
     assert_predicate resumed.outcome, :completed?
     assert_equal 2, resumed.usage.steps
+    raw = JSON.parse(resumed.raw_result)
+    assert_equal JSON.parse(first.raw_result).fetch("pricing"), raw.fetch("pricing").first(1)
+    assert_in_delta 0.02, resumed.usage.cost_usd
+    assert_equal resumed.usage.cost_usd, raw.fetch("list_cost_usd")
+    assert_in_delta 0.01, raw.fetch("cost_usd")
+    assert_equal 0.0, raw.fetch("pricing").last.fetch("billed_cost_usd")
+    assert_nil raw.fetch("billed_cost_usd")
+    assert_nil resumed.usage.as_json.fetch(:billed_cost_usd)
     assert_equal JSON.parse(first.raw_result)["messages"], JSON.parse(resumed.raw_result)["messages"].first(4)
   end
 
   def test_a_submission_is_a_completed_scored_trial_with_priced_usage
-    agent, task = build_agent({ cmd: "echo hello > /app/hello.txt", content: "I made the file." }, SUBMIT)
+    agent, task = build_agent({ cmd: "echo hello > /app/hello.txt", content: "I made the file." }, SUBMIT, reported_cost: 0.0025)
+    task.config.agent.cost_limit = 0.006
     response, trajectory = run_agent(agent, task)
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
     assert_in_delta 0.02, response.usage.cost_usd
+    assert_in_delta 0.005, response.usage.billed_cost_usd
     assert_equal 2, response.usage.steps
-    assert_equal :model_registry, response.usage.cost_source.name
+    assert_equal "model_registry", JSON.parse(response.raw_result).dig("list_cost_source", "name")
+    environment = TestEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
+    trial = agent.stub(:run, response) { run_trial(task, agent:, environment:) }
+    assert_equal :completed, trial.status
 
     assert_equal "ATIF-v1.7", trajectory["schema_version"]
     assert_equal "submitted", trajectory.dig("extra", "status")
@@ -147,10 +162,21 @@ class MiniswenAdapterTest < Minitest::Test
     assert_equal [ "cd /app; uname -srvm", "cd /app; ls", "cd /app; #{SUBMIT[:cmd]}" ], environment.commands
   end
 
-  def test_tokens_billed_at_an_unknown_rate_are_refused_not_free
-    agent, task = build_agent(SUBMIT, model: "test-unpriced")
+  def test_a_known_charge_needs_no_registry_price
+    agent, task = build_agent(SUBMIT, model: "test-unpriced", reported_cost: 0.003)
+    response, = run_agent(agent, task)
 
-    assert_raises(Miniswen::AccountingError) { run_agent(agent, task) }
+    assert_predicate response.outcome, :completed?
+    assert_nil response.usage.cost_usd
+    assert_in_delta 0.003, response.usage.billed_cost_usd
+    assert_in_delta 0.003, JSON.parse(response.raw_result).fetch("billed_cost_usd")
+  end
+
+  def test_unpriced_call_reaches_trial_as_accounting_error
+    agent, task = build_agent(SUBMIT, model: "test-unpriced")
+    result = run_trial(task, agent:, environment: TestEnvironment.new)
+
+    assert_predicate result.outcome, :accounting_error?
   end
 
   def test_the_profile_config_reaches_the_loop_mini_style
