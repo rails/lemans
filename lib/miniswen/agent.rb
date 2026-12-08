@@ -161,9 +161,9 @@ module Miniswen
     end
 
     Result = Data.define(:status, :submission, :messages, :steps, :cost_source,
-                         :input_tokens, :output_tokens, :cached_tokens, :thinking_tokens, :cost_usd,
-                         :error, :cache_id) do
-      def initialize(cache_id: nil, **attributes) = super(cache_id:, **attributes)
+                         :input_tokens, :output_tokens, :cached_tokens, :thinking_tokens,
+                         :error, :cache_id, :list_cost_usd, :billed_cost_usd) do
+      def initialize(cache_id: nil, list_cost_usd: nil, billed_cost_usd: nil, **attributes) = super
 
       def success? = status == :submitted
 
@@ -181,7 +181,7 @@ module Miniswen
                                                 priced_as: source[:priced_as], registry: source[:registry]),
           input_tokens: data[:input_tokens], output_tokens: data[:output_tokens],
           cached_tokens: data[:cached_tokens], thinking_tokens: data[:thinking_tokens],
-          cost_usd: data[:cost_usd],
+          list_cost_usd: data[:list_cost_usd], billed_cost_usd: data[:billed_cost_usd],
           error: data[:error], cache_id: data[:cache_id]
         )
       end
@@ -279,8 +279,7 @@ module Miniswen
     def partial_result(error)
       Result.new(
         status: :error, submission: nil, messages: @messages || [], steps: @steps.to_i,
-        cost_source: cost_source, cost_usd: @cost_known == false ? nil : @cost.to_f,
-        error: error, cache_id:,
+        error: error, cache_id:, cost_source:, list_cost_usd: @list_cost, billed_cost_usd: @billed_cost,
         **(@totals || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 })
       )
     end
@@ -311,9 +310,7 @@ module Miniswen
       ]
 
       @steps = 0
-      @cost = 0.0
-      @cost_known = true
-      @cost_reported = false
+      @list_cost = @billed_cost = @cost = 0.0
       @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 }
       @started_at = @clock.call
     end
@@ -323,12 +320,13 @@ module Miniswen
       @messages = answered_messages(history.messages)
 
       @steps = history.steps.to_i
-      @cost = history.cost_usd.to_f
-      @cost_known = !history.cost_usd.nil?
-      @cost_reported = history.cost_source&.name == :provider_reported
+      @list_cost = history.list_cost_usd
+      @billed_cost = history.billed_cost_usd
+      @cost = @billed_cost || @list_cost
       @totals = { input_tokens: history.input_tokens.to_i, output_tokens: history.output_tokens.to_i,
                   cached_tokens: history.cached_tokens.to_i, thinking_tokens: history.thinking_tokens.to_i }
       @started_at = @clock.call - elapsed(history.messages)
+      raise AccountingError, "cannot enforce cost_limit without a billed or estimated total for the prior session" if max_cost && @cost.nil?
     end
 
     # A turn whose calls did not all get a result cannot go back to a provider:
@@ -355,7 +353,7 @@ module Miniswen
     def limit_reached
       return :step_limit if max_steps.positive? && @steps >= max_steps
       return :time_limit if out_of_time?
-      return :cost_limit if max_cost && @cost_known && @cost >= max_cost
+      return :cost_limit if max_cost && @cost && @cost >= max_cost
 
       nil
     end
@@ -406,18 +404,15 @@ module Miniswen
     # An unpriced completion under a cost ceiling is fatal on the spot: only failing fast stops
     # the spend. Without a ceiling, unknown cost is just a fact to report.
     def track_cost(response)
-      cost = response[:cost_usd]
-      if cost.nil?
-        if @max_cost
-          raise AccountingError,
-                "#{@model} returned an unpriced completion; cost_limit cannot be enforced"
-        end
-
-        @cost_known = false
-      else
-        @cost += cost
+      billed_cost_usd = response[:billed_cost_usd]
+      list_cost_usd = response[:list_cost_usd]
+      cost = billed_cost_usd || list_cost_usd
+      @list_cost = @list_cost && list_cost_usd && @list_cost + list_cost_usd
+      @billed_cost = @billed_cost && billed_cost_usd && @billed_cost + billed_cost_usd
+      @cost = @cost && cost && @cost + cost
+      if max_cost && cost.nil?
+        raise AccountingError, "#{@model} returned an unpriced completion; cost_limit cannot be enforced"
       end
-      @cost_reported = true if response[:reported]
     end
 
     def actions_error(tool_calls)
@@ -456,7 +451,7 @@ module Miniswen
         completion_tokens: response[:output_tokens].to_i,
         cached_tokens: response[:cached_tokens].to_i,
         thinking_tokens: response[:thinking_tokens].to_i,
-        cost_usd: response[:cost_usd]
+        list_cost_usd: response[:list_cost_usd], billed_cost_usd: response[:billed_cost_usd]
       }
     end
 
@@ -515,7 +510,8 @@ module Miniswen
     def finish(status, submission: nil)
       Result.new(
         status: status, submission: submission, messages: @messages, steps: @steps,
-        cost_source: cost_source, cost_usd: @cost_known ? @cost : nil, error: nil, cache_id:, **@totals
+        error: nil, cache_id:,
+        cost_source:, list_cost_usd: @list_cost, billed_cost_usd: @billed_cost, **@totals
       )
     end
 
@@ -562,11 +558,6 @@ module Miniswen
         return CostSource.new(name: :local_provider, model: @model,
                               priced_as: "#{@provider || info&.provider}/#{@id} ($0.00, local)",
                               registry: nil)
-      end
-      if @cost_reported
-        return CostSource.new(name: :provider_reported, model: @model,
-                              priced_as: "#{@provider || info&.provider}/#{@id} (as billed, else the registry price)",
-                              registry: Miniswen.registry_revision)
       end
       return nil unless info
 
@@ -615,6 +606,12 @@ module Miniswen
       raise InfrastructureError, "miniswen: #{@model} returned an empty completion" if response.nil?
 
       tokens = response.tokens
+      if local?
+        list_cost_usd = 0.0
+      elsif info && tokens.input && tokens.output && !tokens.server_tool_use&.any?
+        # RubyLLM exposes OpenRouter catalog rates without the endpoint discount needed to recover pre-promotion prices.
+        list_cost_usd = response.cost(model: info).total
+      end
       {
         content: response.content.to_s,
         thinking: response.thinking&.text,
@@ -630,15 +627,15 @@ module Miniswen
         output_tokens: tokens.output.to_i,
         cached_tokens: tokens.cache_read.to_i,
         thinking_tokens: tokens.thinking.to_i,
-        cost_usd: price(response),
-        reported: !tokens.reported_cost.nil?,
+        list_cost_usd:,
+        billed_cost_usd: tokens.reported_cost,
         provider: response.raw&.body&.dig("provider")
       }
     end
 
     def tool_calls_from(response)
       Array(response.tool_calls&.values).map do |call|
-        entry = { id: call.id, name: call.name, arguments: normalize_arguments(call.arguments) }
+        entry = { id: call.provider_call_id, name: call.name, arguments: call.malformed_arguments || normalize_arguments(call.arguments) }
         entry[:thought_signature] = call.thought_signature if call.thought_signature
         entry
       end
@@ -665,12 +662,6 @@ module Miniswen
       RubyLLM.models.find(@id, provider: @provider)
     rescue RubyLLM::ModelNotFoundError
       nil
-    end
-
-    def price(response)
-      return 0.0 if local? || (response.tokens.to_h.empty? && response.tokens.reported_cost.nil?)
-
-      info ? info.cost_for(response.tokens).total : response.tokens.reported_cost
     end
   end
 end

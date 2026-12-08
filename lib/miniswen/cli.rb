@@ -125,7 +125,6 @@ module Miniswen
           options[:max_steps] = v
         end
 
-        opts.on("--list-price-budget", "Apply the cost limit at registry list prices") { options[:list_price_budget] = true }
         opts.on("--max-cost=COST", Float, "Max cost (USD)") do |v|
           options[:max_cost] = v
         end
