@@ -46,15 +46,24 @@ class ClaudeCodeAgent::Recovery
     end
   end
 
+  def token_baseline
+    extra = trajectory.final_metrics.fetch(:extra)
+    counts = usage.to_h.slice(:input_tokens, :output_tokens, :cached_tokens).merge(
+      cache_write_tokens: extra["total_cache_creation_input_tokens"], reasoning_tokens: extra[:total_reasoning_tokens]
+    ).compact
+    { "prior_usage" => counts.transform_keys(&:to_s), "checkpoint_models" => @checkpoint.fetch("modelUsage", {}) }
+  end
+
   def cost_baseline(report)
-    cost = usage.cost_usd || (0.0 if usage.steps.zero?)
-    baseline = { "prior_usd" => cost, "prior_source" => usage.cost_source&.name }
-    if report.fetch("modelUsage", {}).any? { |_, u| u["costBasis"] == "unknown" }
-      baseline["checkpoint_model_usage"] = @checkpoint.fetch("modelUsage", {})
-    elsif report["total_cost_usd"]
-      baseline["checkpoint_usd"] = @checkpoint["totalCostUSD"].to_f
-    else
+    cost = usage.estimated_cost_usd
+    baseline = { "prior_usd" => cost, "prior_source" => trajectory.estimated_cost_source }
+    unless ClaudeCodeAgent::Trajectory.list_receipt?(report)
       baseline["prior_message_ids"] = trajectory.steps.filter_map { it.dig(:extra, :message_id) }
+    end
+    if ClaudeCodeAgent::Trajectory.reprice_receipt?(report)
+      baseline["checkpoint_model_usage"] = @checkpoint.fetch("modelUsage", {})
+    elsif ClaudeCodeAgent::Trajectory.list_receipt?(report)
+      baseline["checkpoint_usd"] = @checkpoint["totalCostUSD"].to_f
     end
     baseline
   end

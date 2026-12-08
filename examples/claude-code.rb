@@ -58,13 +58,7 @@ class ClaudeCodeAgent < Lemans::Agent
       raise Lemans::ConfigError, "claude-code: the agent network must reach #{API_HOST} " \
                                  "(agent.environment.network: public, or an allowlist listing it)"
     end
-
-    limits = []
-    limits << "agent.step_limit" if profile.step_limit&.positive?
-    limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
-    limits << "agent.max_output_tokens" if profile.max_output_tokens&.positive?
-    limits << "agent.cost_limit" if profile.cost_limit
-    warn "#{name} plugin does not support #{limits.join(", ")} during execution." unless limits.empty?
+    warn "#{name} plugin does not support agent.cost_limit during execution." if profile.cost_limit
   end
 
   def install(_task, environment)
@@ -90,20 +84,22 @@ class ClaudeCodeAgent < Lemans::Agent
     files = session_files(environment, id)
     raw = (report || {}).merge("session_id" => id, "requested_model" => model.to_s, "exit_code" => finished.exit_code, "session_files" => files)
     raw["timing"] = { "executor_elapsed_seconds" => prior&.elapsed.to_f + finished.duration }
-    raw["recovery_cost"] = prior.cost_baseline(raw) if prior
+    if prior
+      raw["recovery_cost"] = prior.cost_baseline(raw)
+      raw["recovery_tokens"] = prior.token_baseline
+    end
     models = files.values.flat_map { |records| records.filter_map { it.dig("message", "model") if it["type"] == "assistant" } }
     prices = prior ? prior.result.fetch("pricing", {}).dup : {}
     (models | raw.fetch("modelUsage", {}).keys).each { |name| prices[name] = model_price(name) unless prices.key?(name) }
     raw["pricing"] = prices.compact
+    raw["pricing_unit"] = "USD per million tokens"
     trajectory = Trajectory.new(raw)
     new_responses = trajectory.root_message_ids - prior.trajectory.root_message_ids if prior
 
-    if finished.exit_code == 124
-      status = :agent_timeout
-    elsif !report
+    if !report
       error = "claude-code: no result (exit #{finished.exit_code}): #{environment.exec("head -c 2000 #{STDERR_PATH}").output}"
     elsif (report["is_error"] && report["subtype"] == "success") || !OUTCOMES.key?(report["subtype"])
-      error = report["result"] || report["subtype"]
+      error = report["result"] || report["subtype"] || "claude-code: missing result subtype"
     elsif trajectory.steps.none? { !it.dig(:extra, :is_sidechain) }
       error = "claude-code: no native session transcript for #{id}"
     elsif prior && report["subtype"] == "success" && (report["session_id"] != id || new_responses.empty?)
@@ -114,7 +110,11 @@ class ClaudeCodeAgent < Lemans::Agent
       status = OUTCOMES.fetch(report["subtype"])
     end
 
-    Response.new(outcome: (Lemans::Result::Outcome.new(status) if status), usage: trajectory.usage,
+    usage = trajectory.usage
+    raw["estimated_cost_usd"] = usage.estimated_cost_usd
+    raw["estimated_cost_source"] = trajectory.estimated_cost_source
+    raw["billed_cost_usd"] = usage.billed_cost_usd
+    Response.new(outcome: Lemans::Result::Outcome.new(status || :agent_error, error), usage:,
                  trajectory: (trajectory unless trajectory.steps.empty?), raw_result: raw, error:)
   end
 
@@ -149,10 +149,17 @@ class ClaudeCodeAgent < Lemans::Agent
   def model_price(name)
     info = RubyLLM.models.find(name, provider: "anthropic")
     input = info.price(:input)
-    return if !input || info.pricing&.text_tokens&.long_context
+    return unless input
 
-    { "input" => input, "output" => info.price(:output), "cache_read" => info.price(:cache_read),
-      "cache_write" => info.price(:cache_write), "cache_write_1h" => input * 2, "registry" => Miniswen.registry_revision }
+    rates = { "input" => input, "output" => info.price(:output), "cache_read" => info.price(:cache_read),
+              "cache_write" => info.price(:cache_write), "cache_write_1h" => input * 2, "registry" => Miniswen.registry_revision }
+    pricing = info.pricing.text_tokens
+    if (tier = pricing.long_context) && pricing.long_context_threshold
+      rates["long_context_threshold"] = pricing.long_context_threshold
+      rates["long_context"] = { "input" => tier.input_per_million, "output" => tier.output_per_million, "cache_read" => tier.cache_read_input_per_million,
+                                "cache_write" => tier.cache_write_input_per_million, "cache_write_1h" => tier.input_per_million && tier.input_per_million * 2 }.compact
+    end
+    rates
   rescue RubyLLM::ModelNotFoundError
     nil
   end
@@ -178,12 +185,20 @@ class ClaudeCodeAgent < Lemans::Agent
     name, effort = model.to_s.split("#", 2)
     argv += [ "--model", name ] unless name.to_s.empty?
     argv += [ "--effort", effort ] if effort
+    argv += [ "--max-turns", profile.step_limit ] if profile.step_limit.to_i.positive?
     "#{PATH} cd #{Shellwords.escape(task.environment.workdir)} && #{argv.map { Shellwords.escape(it.to_s) }.join(" ")}"
   end
 
   # IS_SANDBOX lets --dangerously-skip-permissions run as root
   def claude_env
-    ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1", "CLAUDE_CONFIG_DIR" => "#{STATE_DIR}/config")
+    env = ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1", "CLAUDE_CONFIG_DIR" => "#{STATE_DIR}/config")
+    if profile.exec_timeout.to_i.positive?
+      ms = (profile.exec_timeout * 1000).to_i
+      env["BASH_DEFAULT_TIMEOUT_MS"] = [ ms, 120_000 ].min.to_s
+      env["BASH_MAX_TIMEOUT_MS"] = ms.to_s
+    end
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = profile.max_output_tokens.to_s if profile.max_output_tokens.to_i.positive?
+    env
   end
 end
 

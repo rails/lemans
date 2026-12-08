@@ -4,13 +4,14 @@ require "set"
 
 class ClaudeCodeAgent::Trajectory
   attr_accessor :session_id
-  attr_reader :steps
+  attr_reader :steps, :estimated_cost_source
 
   def initialize(result)
     @result = result
     @session_id = result["atif_session_id"] || result["session_id"]
     @steps = []
     @messages = {}
+    @usage_by_message = {}
     @calls = {}
     @completed = Set.new
     files = result.fetch("session_files") { raise ArgumentError, "Claude result has no saved native session files to replay" }
@@ -30,6 +31,8 @@ class ClaudeCodeAgent::Trajectory
       end
     end
     events = events.sort_by.with_index { |event, index| [ event["timestamp"].to_s, index ] }
+    observed_children = files.keys.count { it.include?("/subagents/") && files[it].any? { |record| record["type"] == "assistant" } }
+    @missing_children = result.dig("subagent_stats", "spawned").to_i > observed_children
     @version = events.filter_map { it["version"] }.first || "unknown"
     models = events.select { it["type"] == "assistant" && it.dig("message", "model") && it.dig("message", "model") != "<synthetic>" }
     @model = (models.find { !it["isSidechain"] } || models.first)&.dig("message", "model") || result["requested_model"].to_s.split("#").first
@@ -50,7 +53,7 @@ class ClaudeCodeAgent::Trajectory
     {
       schema_version: "ATIF-v1.7", session_id:,
       agent: { name: ClaudeCodeAgent::NAME, version: @version, model_name: @model, extra: @agent_extra }.compact,
-      steps:, final_metrics:, extra: { claude_session_id: @result["session_id"], status: @result["subtype"] }.compact
+      steps:, final_metrics:, notes: "Steps count model responses, including delegated conversations.", extra: { claude_session_id: @result["session_id"], status: @result["subtype"] }.compact
     }
   end
 
@@ -60,9 +63,9 @@ class ClaudeCodeAgent::Trajectory
 
   def usage
     totals = final_metrics
-    Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens].to_i, output_tokens: totals[:total_completion_tokens].to_i,
-                              cached_tokens: totals[:total_cached_tokens].to_i, steps: @steps.sum { it[:llm_call_count].to_i },
-                              cost_usd: totals[:total_cost_usd], cost_source: @cost_source)
+    Lemans::Result::Usage.new(input_tokens: totals[:total_prompt_tokens], output_tokens: totals[:total_completion_tokens],
+                              cached_tokens: totals[:total_cached_tokens], steps: totals[:total_steps],
+                              estimated_cost_usd: totals[:total_cost_usd], billed_cost_usd: nil)
   end
 
   private
@@ -86,8 +89,10 @@ class ClaudeCodeAgent::Trajectory
       @messages[id] = turn if id
     end
     turn[:extra][:stop_reason] = message["stop_reason"] if message["stop_reason"]
-    if turn[:llm_call_count].positive? && message["usage"].is_a?(Hash)
-      turn[:metrics] = metrics(message["usage"], turn[:model_name])
+    if turn[:llm_call_count].positive? && message["usage"].is_a?(Hash) && message["usage"].any?
+      usage = message["usage"]
+      usage = @usage_by_message[id] = @usage_by_message.fetch(id, {}).merge(usage) if id
+      turn[:metrics] = metrics(usage, turn[:model_name])
     end
 
     contents = message["content"]
@@ -179,15 +184,15 @@ class ClaudeCodeAgent::Trajectory
   end
 
   def metrics(usage, model)
-    cached = usage["cache_read_input_tokens"].to_i
-    written = usage["cache_creation_input_tokens"].to_i
+    input, output = usage.values_at("input_tokens", "output_tokens")
+    cached, written = usage.values_at("cache_read_input_tokens", "cache_creation_input_tokens")
     cost = if [ nil, "standard" ].include?(usage["speed"]) && [ nil, "standard" ].include?(usage["service_tier"]) &&
               usage.dig("server_tool_use", "web_search_requests").to_i.zero?
-      estimate(model, usage["input_tokens"], usage["output_tokens"], cached, written, usage.dig("cache_creation", "ephemeral_1h_input_tokens"))
+      estimate(model, input, output, cached, written, usage.dig("cache_creation", "ephemeral_1h_input_tokens"))
     end
     extra = usage.except("input_tokens", "output_tokens")
-    extra["cost_source"] = "model_registry" if cost
-    { prompt_tokens: usage["input_tokens"].to_i + cached + written, completion_tokens: usage["output_tokens"].to_i,
+    extra["estimated_cost_source"] = "model_registry" if cost
+    { prompt_tokens: (input + cached + written if input && cached && written), completion_tokens: output,
       cached_tokens: cached, cost_usd: cost, extra: }.compact
   end
 
@@ -195,9 +200,74 @@ class ClaudeCodeAgent::Trajectory
     prices = @result.dig("pricing", model)
     return unless prices && [ input, output, cached, written ].all? { it.is_a?(Integer) && it >= 0 }
 
+    if (threshold = prices["long_context_threshold"]) && input + cached + written > threshold
+      prices = prices.merge(prices.fetch("long_context"))
+    end
     counts = { "input" => input, "output" => output, "cache_read" => cached, "cache_write" => written - hour.to_i, "cache_write_1h" => hour.to_i }
     return unless counts.all? { |key, n| n.zero? || (n.positive? && prices[key]) }
     counts.sum { |key, n| prices[key].to_f * n } / 1_000_000.0
+  end
+
+  def self.list_receipt?(result)
+    models = result.fetch("modelUsage", {})
+    result["total_cost_usd"] && models.any? && models.values.all? { it["costBasis"] == "list" }
+  end
+
+  def self.reprice_receipt?(result)
+    result.fetch("modelUsage", {}).any? { |_, entry| entry["costBasis"] != "list" }
+  end
+
+  def receipt_tokens
+    models = @result.fetch("modelUsage", {}).values
+    return if models.empty?
+
+    base = @result["recovery_tokens"]
+    return if @result["recovery_cost"] && !base
+    prior = base&.fetch("prior_usage")
+    restored = base&.fetch("checkpoint_models", {})&.values || []
+    fields = { "input_tokens" => "inputTokens", "cached_tokens" => "cacheReadInputTokens", "cache_write_tokens" => "cacheCreationInputTokens",
+               "output_tokens" => "outputTokens", "reasoning_tokens" => "thinkingTokens" }
+    counts = fields.filter_map do |field, key|
+      next unless (models + restored).all? { it[key].is_a?(Integer) }
+
+      delta = models.sum { it.fetch(key) } - restored.sum { it.fetch(key) }
+      [ field, delta ] unless delta.negative?
+    end.to_h
+    prompt = [ counts.delete("input_tokens"), counts["cached_tokens"], counts["cache_write_tokens"] ]
+    counts["input_tokens"] = prompt.sum if prompt.all?
+    return counts unless base
+
+    counts.filter_map { |field, count| [ field, prior[field] + count ] if prior[field] }.to_h
+  end
+
+  def new_calls(recovery)
+    prior_ids = Array(recovery&.fetch("prior_message_ids", nil)).to_set
+    @steps.select { it[:llm_call_count].to_i.positive? && !prior_ids.include?(it.dig(:extra, :message_id)) }
+  end
+
+  def reprice_receipt(model, entry, recovery)
+    checkpoint = recovery&.dig("checkpoint_model_usage", model) || {}
+    return unless entry["webSearchRequests"].to_i == checkpoint["webSearchRequests"].to_i
+
+    input, output, cached, written, hour = %w[inputTokens outputTokens cacheReadInputTokens cacheCreationInputTokens cacheCreationEphemeral1hInputTokens].map do |key|
+      entry[key] - checkpoint[key].to_i if entry[key]
+    end
+    return unless [ input, output, cached, written ].all? { it.is_a?(Integer) && it >= 0 }
+
+    prompt = input + cached + written
+    threshold = @result.dig("pricing", model, "long_context_threshold")
+    if (!threshold || prompt <= threshold) && (written.zero? || hour)
+      return estimate(model, input, output, cached, written, hour)
+    end
+    return if recovery && !recovery["prior_message_ids"]
+
+    calls = new_calls(recovery).select { it[:model_name] == model }
+    metrics = calls.filter_map { it[:metrics] }
+    return unless calls.any? && calls.size == metrics.size && metrics.all? { it[:cost_usd] }
+    return unless metrics.sum { it[:prompt_tokens] } == prompt && metrics.sum { it[:completion_tokens] } == output &&
+      metrics.sum { it[:cached_tokens] } == cached && metrics.sum { it[:extra]["cache_creation_input_tokens"].to_i } == written
+
+    metrics.sum { it[:cost_usd] }
   end
 
   def total_cost
@@ -206,23 +276,14 @@ class ClaudeCodeAgent::Trajectory
     return if recovery && recovery["prior_usd"].nil?
 
     source = :model_registry
-    if models.any? { |_, u| u["costBasis"] == "unknown" }
-      costs = models.map do |model, u|
-        checkpoint = recovery&.dig("checkpoint_model_usage", model) || {}
-        next unless u["webSearchRequests"].to_i == checkpoint["webSearchRequests"].to_i
-        counts = %w[inputTokens outputTokens cacheReadInputTokens cacheCreationInputTokens cacheCreationEphemeral1hInputTokens].map do |key|
-          u[key] - checkpoint[key].to_i if u[key]
-        end
-        estimate(model, *counts)
-      end
-    elsif @result["total_cost_usd"]
+    if self.class.reprice_receipt?(@result)
+      costs = models.map { |model, entry| reprice_receipt(model, entry, recovery) }
+    elsif self.class.list_receipt?(@result)
       # On resume Claude's receipt includes the last cost-state it restored.
       costs = [ @result["total_cost_usd"] - recovery&.fetch("checkpoint_usd").to_f ]
       source = :claude_code
     else
-      prior_ids = Array(recovery&.fetch("prior_message_ids")).to_set
-      calls = @steps.select { it[:llm_call_count].to_i.positive? && !prior_ids.include?(it.dig(:extra, :message_id)) }
-      costs = calls.map { it.dig(:metrics, :cost_usd) }
+      costs = new_calls(recovery).map { it.dig(:metrics, :cost_usd) }
     end
     return if (costs.empty? && !recovery) || costs.any?(&:nil?)
 
@@ -231,28 +292,41 @@ class ClaudeCodeAgent::Trajectory
     if prior.positive? && previous_source && previous_source != source
       source = costs.sum.zero? ? previous_source : :mixed
     end
-    registry = @result.dig("pricing", @model, "registry") unless source == :claude_code
-    @cost_source = Lemans::Result::CostSource.build(name: source, model: @model, registry:)
+    @estimated_cost_source = source
     prior + costs.sum
   end
 
-  def final_metrics
+  public def final_metrics
     @final_metrics ||= begin
       recorded = @steps.filter_map { it[:metrics] }
-      cost = total_cost
+      calls = @steps.sum { it[:llm_call_count].to_i }
+      complete = calls.positive? && !@missing_children && calls == recorded.size
+      totals = {}
+      if complete
+        %i[prompt_tokens completion_tokens cached_tokens].each do |key|
+          values = recorded.map { it[key] }
+          totals[key] = values.sum if values.all?
+        end
+      end
+      cost = total_cost unless @missing_children && @result.fetch("modelUsage", {}).empty?
       extra = {}
       %w[cache_creation_input_tokens cache_read_input_tokens].each do |key|
-        values = recorded.filter_map { it[:extra][key] }
-        extra["total_#{key}"] = values.sum unless values.empty?
+        values = recorded.map { it.dig(:extra, key) }
+        extra["total_#{key}"] = values.sum if complete && values.all?
       end
       tiers = recorded.filter_map { it[:extra]["service_tier"] }.uniq.sort
       extra[:service_tiers] = tiers unless tiers.empty?
-      extra[:cost_source] = @cost_source.name == :claude_code ? "claude_code_estimate" : @cost_source.name.to_s if @cost_source
-      extra[:cost_from_cli_result] = true if @cost_source&.name == :claude_code && cost == @result["total_cost_usd"]
-      { total_steps: @steps.size, total_prompt_tokens: (recorded.sum { it[:prompt_tokens] } unless recorded.empty?),
-        total_completion_tokens: (recorded.sum { it[:completion_tokens] } unless recorded.empty?),
-        total_cached_tokens: (recorded.sum { it[:cached_tokens] } unless recorded.empty?), total_cost_usd: cost,
-        extra: }.compact
+      extra[:estimated_cost_source] = @estimated_cost_source == :claude_code ? "claude_code_estimate" : @estimated_cost_source.to_s if @estimated_cost_source
+      extra[:cost_from_cli_result] = true if @estimated_cost_source == :claude_code && cost == @result["total_cost_usd"]
+      receipt = receipt_tokens.to_h
+      reasoning = recorded.map { it.dig(:extra, "output_tokens_details", "thinking_tokens") }
+      extra[:total_reasoning_tokens] = reasoning.sum if complete && reasoning.all?
+      extra[:total_reasoning_tokens] = receipt["reasoning_tokens"] if receipt["reasoning_tokens"]
+      extra["total_cache_creation_input_tokens"] = receipt["cache_write_tokens"] if receipt["cache_write_tokens"]
+      extra["total_cache_read_input_tokens"] = receipt["cached_tokens"] if receipt["cached_tokens"]
+      { total_steps: (calls if calls.positive? && !@missing_children), total_prompt_tokens: receipt["input_tokens"] || totals[:prompt_tokens],
+        total_completion_tokens: receipt["output_tokens"] || totals[:completion_tokens],
+        total_cached_tokens: receipt["cached_tokens"] || totals[:cached_tokens], total_cost_usd: cost, extra: }.compact
     end
   end
 end

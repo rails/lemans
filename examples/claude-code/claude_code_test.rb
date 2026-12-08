@@ -26,7 +26,7 @@ class ClaudeCodeTest < Minitest::Test
           remote = "#{env.fetch('CLAUDE_CONFIG_DIR')}/projects/#{path.gsub('SESSION', id)}"
           files[remote] = files[remote].to_s + text
         end
-        result.with(output: report ? JSON.generate(report.merge(session_id: id)) : "", exit_code: status || 0, duration: duration || 0)
+        result.with(output: report ? JSON.generate({ modelUsage: { "test-model" => { costBasis: "list" } } }.merge(report, session_id: id)) : "", exit_code: status || 0, duration: duration || 0)
       when /find .* -print0/ then result.with(output: files.keys.join("\0"))
       when /\Ahead -c / then result.with(output: diagnostic)
       else result
@@ -54,18 +54,18 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal @profile.model, @agent.model
   end
 
-  def test_unsupported_profile_settings
-    _, warning = capture_io { ClaudeCodeAgent.new(profile: @profile) }
-    assert_equal "claude-code plugin does not support agent.step_limit, agent.exec_timeout during execution.\n", warning
+  def test_native_limits
+    @profile.step_limit = 3
+    @profile.max_output_tokens = 4096
+    @profile.exec_timeout = 4
+    @profile.cost_limit = 0.25
+    _, warning = capture_io { @agent = Lemans::Agents.build("claude-code", profile: @profile) }
+    @agent.run(@task, @environment)
 
-    @profile.max_output_tokens = 32
-    @profile.cost_limit = 0.1
-    _, warning = capture_io { ClaudeCodeAgent.new(profile: @profile) }
-    assert_equal "claude-code plugin does not support agent.step_limit, agent.exec_timeout, agent.max_output_tokens, agent.cost_limit during execution.\n", warning
-
-    @profile.step_limit = @profile.exec_timeout = @profile.max_output_tokens = 0
-    @profile.cost_limit = nil
-    assert_silent { ClaudeCodeAgent.new(profile: @profile) }
+    assert_equal "claude-code plugin does not support agent.cost_limit during execution.\n", warning
+    assert_equal "3", @environment.args.fetch(@environment.args.index("--max-turns") + 1)
+    refute_includes @environment.args, "--max-budget-usd"
+    assert_equal %w[4000 4000 4096], @environment.launch_env.values_at("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS")
   end
 
   def test_native_recovery
@@ -78,7 +78,9 @@ class ClaudeCodeTest < Minitest::Test
                                 { type: "cost-state", totalCostUSD: 0.25 } ].map { JSON.generate(it) }.join("\n"),
       "-app/SESSION/subagents/agent-worker.jsonl" => JSON.generate(assistant("child"))
     }
-    previous = JSON.parse(@agent.run(@task, @environment).raw_result)
+    @environment.duration = 12
+    first = @agent.run(@task, @environment)
+    previous = JSON.parse(first.raw_result)
     previous.delete("timing")
     previous["pricing"] = { "test-model" => { "registry" => "original" } }
     restarted = TestClaudeEnvironment.new
@@ -97,7 +99,7 @@ class ClaudeCodeTest < Minitest::Test
     assert_includes args.fetch(args.index("-p") + 1), "Continue the interrupted task"
     refute_includes args, @task.instruction
     [ @environment.args, args ].each do |argv|
-      refute_includes argv, "--max-turns"
+      assert_equal "1", argv.fetch(argv.index("--max-turns") + 1)
       refute_includes argv, "--max-budget-usd"
     end
     assert_equal 80, restarted.timeouts.first
@@ -105,7 +107,7 @@ class ClaudeCodeTest < Minitest::Test
     previous["session_files"].each { |path, rows| assert_equal rows, raw.fetch("session_files").fetch(path).first(rows.size) }
     assert_equal previous["pricing"], raw["pricing"]
     assert_equal 17, raw.dig("timing", "executor_elapsed_seconds")
-    assert_equal [ 3, 3, 0.4 ], response.usage.to_h.values_at(:steps, :output_tokens, :cost_usd)
+    assert_equal [ 3, 3, 0.4 ], response.usage.to_h.values_at(:steps, :output_tokens, :estimated_cost_usd)
     replay = ClaudeCodeAgent::Trajectory.new(raw)
     assert_equal response.usage, replay.usage
     assert_equal response.trajectory.to_atif, replay.to_atif
@@ -124,8 +126,8 @@ class ClaudeCodeTest < Minitest::Test
     interrupted.status = 124
     interrupted.duration = 3
     second = @agent.run(@task, interrupted, history: JSON.generate(first))
-    assert_equal :agent_timeout, second.outcome.status
-    assert_in_delta 0.00002, second.usage.cost_usd, 1e-12
+    assert_equal :agent_error, second.outcome.status
+    assert_in_delta 0.00002, second.usage.estimated_cost_usd, 1e-12
 
     resumed = TestClaudeEnvironment.new
     resumed.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("three")) }
@@ -136,8 +138,9 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal :completed, third.outcome.status
     assert_equal 9, raw.dig("timing", "executor_elapsed_seconds")
     assert_equal [ 3, 3 ], third.usage.to_h.values_at(:steps, :output_tokens)
-    assert_in_delta 0.01002, third.usage.cost_usd, 1e-12
-    assert_equal :mixed, third.usage.cost_source.name
+    assert_in_delta 0.01002, third.usage.estimated_cost_usd, 1e-12
+    assert_equal "mixed", raw["estimated_cost_source"]
+    assert_equal third.usage.estimated_cost_usd, raw["estimated_cost_usd"]
   end
 
   def test_recovery_timeout
@@ -166,7 +169,7 @@ class ClaudeCodeTest < Minitest::Test
     response = @agent.run(@task, fresh, history: unpriced.raw_result)
 
     assert_equal :completed, response.outcome.status
-    assert_nil response.usage.cost_usd
+    assert_nil response.usage.estimated_cost_usd
     assert_equal 2, response.usage.steps
   end
 
@@ -185,7 +188,7 @@ class ClaudeCodeTest < Minitest::Test
     fresh.report = { type: "result", subtype: "success" }
     response = @agent.run(@task, fresh, history: JSON.generate(prior))
     assert_includes response.error, "no new assistant response"
-    assert_nil response.outcome
+    assert_equal :agent_error, response.outcome.status
 
     record = assistant("missing-usage")
     record[:message].delete(:usage)
@@ -227,7 +230,7 @@ class ClaudeCodeTest < Minitest::Test
     observation = { type: "user", uuid: "u", timestamp: "5", toolUseResult: { stdout: "one" }, message: { content: [
       { type: "tool_result", tool_use_id: "call", content: "one" }, { type: "text", text: " revision\n" }
     ] } }
-    child = assistant.merge(timestamp: "4", uuid: "c", message: { id: "c1", model: "child", content: "done", usage: { input_tokens: 2, output_tokens: 1 } })
+    child = assistant.merge(timestamp: "4", uuid: "c", message: { id: "c1", model: "child", content: "done", usage: { input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } })
     jsonl = ->(*events) { events.map { JSON.generate(it) }.join("\n") + "\n" }
     @environment.sessions = { "-app/SESSION/session.jsonl" => jsonl.(user, assistant, chunk, observation) + '{"incomplete"',
                               "-app/SESSION/subagents/agent-worker.jsonl" => jsonl.(chunk, child) }
@@ -244,8 +247,8 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal "Read", steps[1].dig(:tool_calls, 0, :function_name)
     assert_equal "call", steps[1].dig(:observation, :results, 0, :source_call_id)
     assert_equal "one\n\n[stdout]\none", steps[1].dig(:observation, :results, 0, :content)
-    assert_equal [ 4, 19, 8, 8 ], atif[:final_metrics].values_at(:total_steps, :total_prompt_tokens, :total_completion_tokens, :total_cached_tokens)
-    assert_equal [ 19, 8, 2, 0.01 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps, :cost_usd)
+    assert_equal [ 2, 19, 8, 8 ], atif[:final_metrics].values_at(:total_steps, :total_prompt_tokens, :total_completion_tokens, :total_cached_tokens)
+    assert_equal [ 19, 8, 2, 0.01 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps, :estimated_cost_usd)
   end
 
   def test_incomplete_session
@@ -254,13 +257,18 @@ class ClaudeCodeTest < Minitest::Test
     @environment.status = 1
     response = @agent.run(@task, @environment)
     assert_includes response.error, @environment.diagnostic
+    assert_equal :agent_error, response.outcome.status
     assert_equal 1, JSON.parse(response.raw_result).fetch("session_files").size
 
-    @environment.status = 124
-    response = @agent.run(@task, @environment)
-    assert_equal :agent_timeout, response.outcome.status
-    assert_equal "Fix this.\n", response.trajectory.steps.first[:message]
-    assert_nil response.usage.cost_usd
+    @environment.duration = @profile.timeout
+    [ 124, 137 ].each do |exit_code|
+      @environment.status = exit_code
+      response = @agent.run(@task, @environment)
+      assert_equal :agent_error, response.outcome.status
+      assert_includes response.error, "no result (exit #{exit_code})"
+      assert_equal "Fix this.\n", response.trajectory.steps.first[:message]
+      assert_nil response.usage.estimated_cost_usd
+    end
 
     @environment.status = 0
     @environment.report = { type: "result", subtype: "success" }
@@ -271,6 +279,51 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal({}, JSON.parse(response.raw_result).fetch("session_files"))
   end
 
+  def test_native_result_survives_executor_timeout
+    @environment.status = 124
+    @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.0, modelUsage: { "test-model" => { costBasis: "list", outputTokens: 7 } } }
+    assistant = { type: "assistant", message: { id: "partial", model: "test-model", usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    @environment.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant) }
+    response = @agent.run(@task, @environment)
+    raw = JSON.parse(response.raw_result)
+
+    assert_equal :completed, response.outcome.status
+    assert_equal [ 10, 7, 1, 0.0, nil ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps, :estimated_cost_usd, :billed_cost_usd)
+    assert_nil raw.fetch("billed_cost_usd")
+    assert_equal response.usage, ClaudeCodeAgent::Trajectory.new(raw).usage
+  end
+
+  def test_recovery_replays_the_same_native_token_delta_in_memory_and_from_json
+    row = { "inputTokens" => 3, "cacheReadInputTokens" => 10, "cacheCreationInputTokens" => 4, "outputTokens" => 2, "costBasis" => "list" }
+    @environment.sessions = { "-app/SESSION.jsonl" => [ assistant("old"), { type: "cost-state", totalCostUSD: 0.1,
+      modelUsage: { "test-model" => row } } ].map { JSON.generate(it) }.join("\n") + "\n" }
+    @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.1, modelUsage: { "test-model" => row } }
+    initial = @agent.run(@task, @environment)
+    resumed = TestClaudeEnvironment.new
+    resumed.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("new")) }
+    resumed.report = { type: "result", subtype: "success", total_cost_usd: 0.2, modelUsage: { "test-model" => row.merge("inputTokens" => 7) } }
+    response = @agent.run(@task, resumed, history: initial.raw_result)
+
+    assert_nil response.error
+    assert_equal 21, response.usage.input_tokens
+    assert_equal response.usage, ClaudeCodeAgent::Trajectory.new(JSON.parse(response.raw_result)).usage
+  end
+
+  def test_receipt_tokens_cover_missing_child_transcripts_and_subtract_restored_counts
+    model = { "inputTokens" => 3, "cacheReadInputTokens" => 10, "cacheCreationInputTokens" => 4, "outputTokens" => 2, "costBasis" => "list" }
+    raw = { "session_files" => { "root.jsonl" => [ JSON.parse(JSON.generate(assistant("one"))) ] }, "modelUsage" => { "m" => model },
+            "subagent_stats" => { "spawned" => 1 }, "total_cost_usd" => 0.1 }
+    trajectory = ClaudeCodeAgent::Trajectory.new(raw)
+    assert_equal [ 17, 2, 10, nil, 0.1 ], trajectory.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens, :steps, :estimated_cost_usd)
+    assert_equal 4, trajectory.final_metrics.dig(:extra, "total_cache_creation_input_tokens")
+    raw["recovery_tokens"] = { "prior_usage" => { "input_tokens" => 20, "cached_tokens" => 5, "cache_write_tokens" => 3, "output_tokens" => 6 },
+                               "checkpoint_models" => { "m" => { "inputTokens" => 1, "cacheReadInputTokens" => 4, "cacheCreationInputTokens" => 2,
+                                                                  "outputTokens" => 1 } } }
+    restored = ClaudeCodeAgent::Trajectory.new(raw)
+    assert_equal [ 30, 7, 11 ], restored.usage.to_h.values_at(:input_tokens, :output_tokens, :cached_tokens)
+    assert_equal 5, restored.final_metrics.dig(:extra, "total_cache_creation_input_tokens")
+  end
+
   def test_cost_replay
     usage = { "input_tokens" => 5, "output_tokens" => 2, "cache_read_input_tokens" => 3, "cache_creation_input_tokens" => 4,
               "cache_creation" => { "ephemeral_1h_input_tokens" => 1 } }
@@ -278,23 +331,36 @@ class ClaudeCodeTest < Minitest::Test
     rates = { "input" => 2, "output" => 10, "cache_read" => 0.1, "cache_write" => 2.5, "cache_write_1h" => 4, "registry" => "test" }
     raw = { "session_files" => { "s.jsonl" => [ record ] }, "pricing" => { "m" => rates } }
     trajectory = ClaudeCodeAgent::Trajectory.new(raw)
-    assert_in_delta 41.8 / 1_000_000, trajectory.usage.cost_usd, 1e-12
-    assert_equal :model_registry, trajectory.usage.cost_source.name
+    assert_in_delta 41.8 / 1_000_000, trajectory.usage.estimated_cost_usd, 1e-12
+    assert_equal :model_registry, trajectory.estimated_cost_source
 
     raw.merge!("total_cost_usd" => 1, "modelUsage" => { "m" => { "costBasis" => "unknown", "webSearchRequests" => 1 } })
-    assert_nil ClaudeCodeAgent::Trajectory.new(raw).usage.cost_usd
+    assert_nil ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd
     raw["modelUsage"]["m"]["costBasis"] = "list"
-    assert_equal 1, ClaudeCodeAgent::Trajectory.new(raw).usage.cost_usd
+    assert_equal 1, ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd
 
     counters = { "inputTokens" => 5, "outputTokens" => 2, "cacheReadInputTokens" => 0, "cacheCreationInputTokens" => 0 }
     raw["recovery_cost"] = { "prior_usd" => 0.25, "checkpoint_usd" => 0.1, "checkpoint_model_usage" => { "m" => counters } }
     raw["modelUsage"]["m"] = counters.merge("costBasis" => "unknown", "outputTokens" => 5)
-    assert_in_delta 0.25 + 30.0 / 1_000_000, ClaudeCodeAgent::Trajectory.new(raw).usage.cost_usd, 1e-12
+    assert_in_delta 0.25 + 30.0 / 1_000_000, ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd, 1e-12
+  end
+
+  def test_managed_receipt_with_long_context_pricing
+    rates = { "input" => 1, "output" => 2, "long_context_threshold" => 100, "long_context" => { "input" => 3 } }
+    calls = [ 60, 110 ].map do |input|
+      { "type" => "assistant", "message" => { "model" => "m", "id" => input.to_s, "usage" => { "input_tokens" => input, "cache_read_input_tokens" => 0, "cache_creation_input_tokens" => 0, "output_tokens" => 5 } } }
+    end
+    receipt = { "inputTokens" => 170, "outputTokens" => 10, "cacheReadInputTokens" => 0, "cacheCreationInputTokens" => 0, "costBasis" => "managed" }
+    raw = { "session_files" => { "root.jsonl" => calls }, "modelUsage" => { "m" => receipt }, "pricing" => { "m" => rates }, "total_cost_usd" => 0.0 }
+
+    assert_in_delta (60 + 110 * 3 + 10 * 2) / 1_000_000.0, ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd, 1e-12
+    calls.pop
+    assert_nil ClaudeCodeAgent::Trajectory.new(raw).usage.estimated_cost_usd
   end
 
   private
 
   def assistant(id)
-    { type: "assistant", message: { id:, model: "test-model", content: id, usage: { input_tokens: 0, output_tokens: 1 } } }
+    { type: "assistant", message: { id:, model: "test-model", content: id, usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } }
   end
 end
