@@ -8,19 +8,11 @@ class CodexAgent::Trajectory
     @root_id = result["thread_id"]
     @session_id = result["session_id"] || @root_id
     @prices = result.fetch("pricing", {})
-    @priced_models = []
     records = result.fetch("rollouts") { raise ArgumentError, "Codex result has no saved rollouts to replay" }
     @children = records.keys.reject { it == @root_id }.group_by do |id|
       CodexAgent::Rollout.spawn(CodexAgent::Rollout.metadata(records.fetch(id)))&.dig("parent_thread_id")
     end
     @document, = build(@root_id)
-    if @document.dig(:final_metrics, :total_cost_usd) && @priced_models.any?
-      rates = @priced_models.uniq.map { @prices.fetch(it) }
-      @cost_source = Lemans::Result::CostSource.build(name: :model_registry, model: @result["model"],
-                                                      priced_as: rates.map { it.fetch("priced_as") }.join(", "),
-                                                      registry: rates.first.fetch("registry"))
-      @document[:final_metrics][:extra][:cost_source] = @cost_source.to_h
-    end
   end
 
   def to_atif
@@ -29,17 +21,15 @@ class CodexAgent::Trajectory
     extra = { codex_thread_id: @root_id, status: outcome == "completed" ? "turn.completed" : "incomplete",
               turn_status: @result["status"], outcome:, exit_code:, error: @result["error"] }.compact
     @document.merge(session_id:, extra: @document.fetch(:extra, {}).merge(extra),
-                    notes: "Token and cost totals include subagents. Costs are estimates using the recorded model prices.").compact
+                    notes: "Steps count model calls across this thread and its subagents. Costs use the recorded API list prices.").compact
   end
 
   def usage
     metrics = @document.fetch(:final_metrics)
     input, output, cached, cost = metrics.values_at(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens, :total_cost_usd)
     calls = metrics.dig(:extra, :model_calls)
-    return unless input && output && cached && calls
-
-    Lemans::Result::Usage.new(input_tokens: input, output_tokens: output, cached_tokens: cached,
-                              steps: calls, cost_usd: cost, cost_source: @cost_source)
+    Lemans::Result::Usage.new(input_tokens: input, output_tokens: output, cached_tokens: cached, steps: calls,
+                              estimated_cost_usd: cost, billed_cost_usd: nil)
   end
 
   private
@@ -48,9 +38,8 @@ class CodexAgent::Trajectory
     root = id == @root_id
     records = @result.fetch("rollouts").fetch(id, [])
     rollout = CodexAgent::Rollout.new(records, id:, prices: @prices, model: (@result.fetch("model").split("#", 2).first if root),
-                                      instruction: (@result["instruction"] if root), rpc_usage: (rpc_usage if root))
+                                      instruction: (@result["instruction"] if root), fallback_usage: (fallback_usage if root))
     tokens = rollout.totals
-    @priced_models.concat(rollout.priced_models)
     totals = {
       total_prompt_tokens: tokens&.fetch("input_tokens", nil), total_completion_tokens: tokens&.fetch("output_tokens", nil),
       total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), total_cost_usd: rollout.cost(tokens),
@@ -80,21 +69,21 @@ class CodexAgent::Trajectory
     end
     extra = totals.slice(:total_reasoning_tokens, :total_cache_write_tokens).compact
     extra[:model_calls] = calls.size if calls
-    metrics = totals.except(:total_reasoning_tokens, :total_cache_write_tokens).compact.merge(total_steps: rollout.steps.size, extra:)
+    metrics = totals.except(:total_reasoning_tokens, :total_cache_write_tokens).merge(total_steps: calls&.size, extra:).compact
     identity = rollout.metadata.merge(rollout.spawn || {}).slice("agent_path", "agent_nickname", "agent_role")
     identity["adapter_version"] = @result["adapter_version"]
     document = {
       schema_version: "ATIF-v1.7", trajectory_id: id,
       agent: { name: CodexAgent::NAME, version: rollout.metadata["cli_version"] || @result["version"] || "unknown",
                model_name: root ? @result["model"] : rollout.model, extra: identity.compact }.compact,
-      steps: rollout.steps, final_metrics: metrics
+      steps: rollout.steps, final_metrics: metrics, notes: "Steps count model calls across this thread and its subagents."
     }.compact
     document[:subagent_trajectories] = children unless children.empty?
     document[:extra] = { missing_subagents: missing } unless missing.empty?
     [ document, calls ]
   end
 
-  def rpc_usage
-    @result["rpc_usage"]&.transform_keys { |key| key.gsub(/[A-Z]/) { |letter| "_#{letter.downcase}" } }
+  def fallback_usage
+    @result["turn_usage"] || @result["rpc_usage"]&.transform_keys { |key| key.gsub(/[A-Z]/) { |letter| "_#{letter.downcase}" } }
   end
 end

@@ -79,7 +79,7 @@ class CodexAgent::Rollout
 
   attr_reader :steps, :spawn, :model, :metadata
 
-  def initialize(records, id:, model:, prices:, instruction: nil, rpc_usage: nil)
+  def initialize(records, id:, model:, prices:, instruction: nil, fallback_usage: nil)
     @metadata = self.class.metadata(records)
     @spawn = self.class.spawn(@metadata)
     @model = model
@@ -88,7 +88,7 @@ class CodexAgent::Rollout
     @calls = {}
     @spawns = {}
     @responses = {}
-    @rpc_usage = rpc_usage
+    @fallback_usage = fallback_usage
     boundary = @metadata["subagent_history_start_ordinal"] if @spawn
     records = records.select { it["ordinal"] && it["ordinal"] >= boundary } if boundary
     native_usage = records.any? { it["type"] == "token_usage_record" }
@@ -147,8 +147,6 @@ class CodexAgent::Rollout
     @spawns.values - targets.keys
   end
 
-  def priced_models = @responses.values.map(&:first).compact.uniq
-
   def totals
     return @reported_total if @reported_total
     usages = @responses.values.map(&:last)
@@ -158,7 +156,7 @@ class CodexAgent::Rollout
         [ key, (values.sum if values.all?) ]
       end.compact
     end
-    @legacy_total || @rpc_usage
+    @legacy_total || @fallback_usage
   end
 
   def cost(tokens)
@@ -168,7 +166,8 @@ class CodexAgent::Rollout
     return costs.sum if costs.any? && costs.all?
 
     models = @responses.values.map(&:first).uniq
-    price(models.first || @model, tokens) if models.size <= 1
+    model = models.first || @model
+    price(model, tokens) if models.size <= 1 && !@prices.dig(model, "long_context")
   end
 
   private
@@ -191,7 +190,11 @@ class CodexAgent::Rollout
     rates = @prices[model]
     return unless rates && usage && usage["input_tokens"] && usage["output_tokens"]
 
-    cached = usage["cached_input_tokens"].to_i
+    if rates["long_context_threshold"] && usage["input_tokens"] > rates.fetch("long_context_threshold")
+      rates = rates.merge(rates.fetch("long_context"))
+    end
+    cached = usage["cached_input_tokens"]
+    return unless cached
     written = usage["cache_write_input_tokens"].to_i
     # Codex includes cache reads/writes in input and reasoning in output.
     uncached = usage.fetch("input_tokens") - cached - written

@@ -47,7 +47,7 @@ class CodexAgent < Lemans::Agent
     elapsed = (prior&.dig("timing", "executor_elapsed_seconds") || prior&.dig("timing", "host_elapsed_seconds")).to_f
     remaining = timeout.positive? ? timeout - elapsed : 0
     if timeout.positive? && remaining <= 0
-      return response_for(prior.except("session_id", "outcome", "error", "status", "exit_code", "usage"), timed_out: true)
+      return response_for(prior.except("session_id", "outcome", "error", "status", "exit_code", "usage"), status: :agent_timeout)
     end
 
     with_home(task, environment) do
@@ -64,16 +64,13 @@ class CodexAgent < Lemans::Agent
       terminal = events.reverse_each.find { %w[turn.completed turn.failed].include?(it["type"]) }
       status = terminal&.fetch("type")&.delete_prefix("turn.")
       id = prior&.fetch("thread_id") || reported_id
-      timed_out = finished.exit_code == 124 || (finished.exit_code == 137 && remaining.positive? && finished.duration >= remaining)
       rollouts = Rollout.collect(environment, id)
-      unless timed_out
-        if !finished.success? || !id || reported_id != id || status != "completed"
-          diagnostic = terminal&.dig("error", "message") || events.reverse_each.find { it["type"] == "error" }&.fetch("message")
-          diagnostic ||= environment.exec("tail -c 2000 #{STATE}/stderr").output
-          error = "codex: #{diagnostic} (exit #{finished.exit_code})"
-        elsif prior && (response_ids(rollouts[id]) - response_ids(prior.fetch("rollouts")[id])).empty?
-          error = "codex: no new recorded usage for the recovered turn"
-        end
+      if !id || reported_id != id || status != "completed"
+        diagnostic = terminal&.dig("error", "message") || events.reverse_each.find { it["type"] == "error" }&.fetch("message")
+        diagnostic ||= environment.exec("tail -c 2000 #{STATE}/stderr").output
+        error = "codex: #{diagnostic} (exit #{finished.exit_code})"
+      elsif prior && (response_ids(rollouts[id]) - response_ids(prior.fetch("rollouts")[id])).empty?
+        error = "codex: no new recorded usage for the recovered turn"
       end
       prices = prior ? prior.fetch("pricing").dup : {}
       models = rollouts.values.flatten(1).filter_map { it.dig("payload", "model") if it["type"] == "turn_context" }
@@ -82,9 +79,11 @@ class CodexAgent < Lemans::Agent
         "thread_id" => id, "version" => @version, "adapter_version" => Lemans::VERSION, "model" => model,
         "instruction" => prior ? prior.fetch("instruction") : task.instruction, "status" => status,
         "timing" => { "executor_elapsed_seconds" => elapsed + finished.duration }, "exit_code" => finished.exit_code,
-        "rollouts" => rollouts, "pricing" => prices.compact
+        # A resumed turn receipt covers only the new invocation.
+        "turn_usage" => (terminal&.fetch("usage", nil) unless prior), "rollouts" => rollouts,
+        "pricing" => prices.compact, "pricing_unit" => "USD per million tokens"
       }.compact
-      response_for(result, timed_out:, error:)
+      response_for(result, error:)
     end
   end
 
@@ -167,14 +166,16 @@ class CodexAgent < Lemans::Agent
     raise Lemans::ConfigError, "codex: could not read the login file at #{path}"
   end
 
-  def response_for(result, timed_out:, error: nil)
+  def response_for(result, status: :completed, error: nil)
     trajectory = Trajectory.new(result)
     usage = trajectory.usage
-    error ||= "missing recorded usage or trajectory" unless timed_out || usage
-    outcome = Lemans::Result::Outcome.new(timed_out ? :agent_timeout : :completed) unless error
-    result["outcome"] = error ? "agent_error" : outcome.status.to_s
+    if status == :completed && !(usage.steps && usage.input_tokens && usage.cached_tokens && usage.output_tokens)
+      error ||= "missing recorded usage or trajectory"
+    end
+    outcome = Lemans::Result::Outcome.new(error ? :agent_error : status, error)
+    result["outcome"] = outcome.status.to_s
     result["error"] = error if error
-    result["usage"] = usage.as_json if usage
+    result["usage"] = usage.as_json
     Response.new(outcome:, error:, usage:, trajectory:, raw_result: result)
   end
 
@@ -189,9 +190,15 @@ class CodexAgent < Lemans::Agent
     output = info.price(:output)
     return unless input.is_a?(Numeric) && output.is_a?(Numeric)
 
-    { "input" => input, "output" => output, "cache_read" => info.price(:cache_read) || input,
-      "cache_write" => info.price(:cache_write) || input, "priced_as" => "#{info.provider}/#{info.id}",
-      "registry" => Miniswen.registry_revision }
+    rates = { "input" => input, "output" => output, "cache_read" => info.price(:cache_read) || input,
+              "cache_write" => info.price(:cache_write) || input, "priced_as" => "#{info.provider}/#{info.id}", "registry" => Miniswen.registry_revision }
+    pricing = info.pricing.text_tokens
+    if (tier = pricing.long_context) && pricing.long_context_threshold
+      rates["long_context_threshold"] = pricing.long_context_threshold
+      rates["long_context"] = { "input" => tier.input_per_million, "output" => tier.output_per_million,
+                                "cache_read" => tier.cache_read_input_per_million, "cache_write" => tier.cache_write_input_per_million }.compact
+    end
+    rates
   rescue RubyLLM::ModelNotFoundError
     nil
   end

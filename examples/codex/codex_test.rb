@@ -52,6 +52,20 @@ class CodexAgentTest < Minitest::Test
     assert_equal "codex: the agent network must reach api.openai.com", assert_raises(Lemans::ConfigError) { build_agent(profile, credentials) }.message
   end
 
+  def test_long_context_prices_each_request_at_its_own_tier
+    rates = { "input" => 1, "cache_read" => 0.1, "cache_write" => 1, "output" => 2, "long_context_threshold" => 100,
+              "long_context" => { "input" => 2, "cache_read" => 0.2, "cache_write" => 2, "output" => 3 } }
+    records = [ 100, 101 ].map.with_index do |count, index|
+      { "type" => "token_usage_record", "payload" => { "response_id" => "r#{index}",
+        "usage" => { "input_tokens" => count, "cached_input_tokens" => 50, "output_tokens" => 1 } } }
+    end
+    rollout = CodexAgent::Rollout.new(records, id: "session", model: "m", prices: { "m" => rates })
+
+    assert_in_delta (57 + 115) / 1_000_000.0, rollout.cost(rollout.totals), 1e-12
+    unmetered = CodexAgent::Rollout.new([], id: "session", model: "m", prices: { "m" => rates })
+    assert_nil unmetered.cost({ "input_tokens" => 201, "output_tokens" => 2 })
+  end
+
   def test_install_cli
     profile = Lemans::Config::Agent.new("codex", "test-model")
     agent = build_agent(profile)
@@ -107,6 +121,8 @@ class CodexAgentTest < Minitest::Test
       end
       response = agent.run(load_task, environment)
       assert_includes response.error, "provider unavailable"
+      assert_equal :agent_error, response.outcome.status
+      assert response.usage.to_h.values.all?(&:nil?)
       assert_equal original, path.read
       assert_empty environment.files
       refute_includes response.raw_result, "refresh"
@@ -129,6 +145,8 @@ class CodexAgentTest < Minitest::Test
       assert_includes command, "cd #{task.environment.workdir}"
       assert_includes Shellwords.split(command), task.instruction
       write_rollouts(environment, task.instruction)
+      root = environment.files.keys.find { it.end_with?("-thread.jsonl") }
+      environment.files[root] += "\n" + JSON.generate(type: "event_msg", payload: { type: "task_complete", duration_ms: 1750 })
       [ [ { type: "thread.started", thread_id: "thread" }, { type: "turn.completed" } ], 0 ]
     end
     result = run_trial(task, agent:, environment:, store:)
@@ -148,7 +166,7 @@ class CodexAgentTest < Minitest::Test
     assert_equal JSON.parse(JSON.generate(result.usage.as_json)), JSON.parse(JSON.generate(replay.usage.as_json))
     assert_empty ATIFSchema.errors(atif)
     assert_equal result.id, atif["session_id"]
-    assert_equal 2, atif.dig("final_metrics", "total_steps")
+    assert_equal 3, atif.dig("final_metrics", "total_steps")
     assert_equal 3, atif.dig("final_metrics", "extra", "model_calls")
     assert_equal 50, atif.dig("final_metrics", "total_prompt_tokens")
     parent_call = atif.fetch("steps").last
@@ -172,24 +190,41 @@ class CodexAgentTest < Minitest::Test
     agent = build_agent(profile)
     sandbox = TestCodexEnvironment.new
     status = 124
+    events = [ { type: "thread.started", thread_id: "thread" } ]
     sandbox.turn = lambda do |command, remaining, _env|
       assert_equal profile.timeout, remaining
       argv = Shellwords.split(command)
       assert_equal "test-model", argv.fetch(argv.index("--model") + 1)
       assert_includes argv, 'model_reasoning_effort="low"'
       write_rollouts(sandbox, "task")
-      [ [ { type: "thread.started", thread_id: "thread" } ], status ]
+      [ events, status ]
     end
 
     [ 124, 137 ].each do |exit_code|
       status = exit_code
       response = agent.run(load_task, sandbox)
-      assert_equal :agent_timeout, response.outcome.status
+      assert_equal :agent_error, response.outcome.status
       assert_equal 50, response.usage.input_tokens
       assert_equal exit_code, response.trajectory.to_atif.dig(:extra, :exit_code)
     end
-    profile.timeout = 0
-    assert_includes agent.run(load_task, sandbox).error, "exit 137"
+    events << { type: "turn.completed" }
+    assert_equal :completed, agent.run(load_task, sandbox).outcome.status
+  end
+
+  def test_partial_terminal_usage_without_rollout
+    profile = Lemans::Config::Agent.new("codex", "test-model")
+    agent = build_agent(profile)
+    sandbox = TestCodexEnvironment.new
+    sandbox.turn = ->(*) { [ [ { type: "turn.completed", usage: { output_tokens: 7 } } ], 124 ] }
+    response = agent.run(load_task, sandbox)
+
+    assert_equal :agent_error, response.outcome.status
+    assert_equal 7, response.usage.output_tokens
+    assert_nil response.usage.input_tokens
+    assert_nil response.usage.steps
+    raw = JSON.parse(response.raw_result)
+    assert_nil raw.fetch("usage").fetch("billed_cost_usd")
+    assert_equal response.usage, CodexAgent::Trajectory.new(raw).usage
   end
 
   def test_native_recovery
@@ -232,9 +267,9 @@ class CodexAgentTest < Minitest::Test
     assert_equal :completed, response.outcome.status
     assert_equal 20, response.usage.input_tokens
     assert_equal 3, response.usage.steps
-    assert_in_delta 0.000040, response.usage.cost_usd, 1e-12
-    assert_equal "saved", response.usage.cost_source.registry
+    assert_in_delta 0.000040, response.usage.estimated_cost_usd, 1e-12
     saved = JSON.parse(response.raw_result)
+    assert_equal "saved", saved.dig("pricing", model, "registry")
     assert_equal root, saved.fetch("thread_id")
     assert_equal 12.5, saved.dig("timing", "executor_elapsed_seconds")
     assert_equal response.usage, CodexAgent::Trajectory.new(saved).usage
@@ -257,7 +292,7 @@ class CodexAgentTest < Minitest::Test
     raw = { "thread_id" => "thread", "model" => "m", "instruction" => "task", "pricing" => {}, "rollouts" => rollouts }
     rollouts.fetch("grandchild").reject! { it["type"] == "token_usage_record" }
     replay = CodexAgent::Trajectory.new(raw)
-    assert_nil replay.usage
+    assert replay.usage.to_h.values.all?(&:nil?)
     assert_nil replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
     assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
 
@@ -268,12 +303,13 @@ class CodexAgentTest < Minitest::Test
     replay = CodexAgent::Trajectory.new(raw)
     assert_equal 50, replay.to_atif.dig(:final_metrics, :total_prompt_tokens)
     assert_nil replay.to_atif.dig(:final_metrics, :extra, :model_calls)
-    assert_nil replay.usage
+    assert_equal 50, replay.usage.input_tokens
+    assert_nil replay.usage.steps
 
     rollouts.delete("child")
     replay = CodexAgent::Trajectory.new(raw)
     assert_equal [ "child" ], replay.to_atif.dig(:extra, :missing_subagents)
-    assert_nil replay.usage
+    assert replay.usage.to_h.values.all?(&:nil?)
   end
 
   def test_code_mode_spawn
@@ -307,12 +343,11 @@ class CodexAgentTest < Minitest::Test
     raw = { "thread_id" => "thread", "model" => "parent-model", "pricing" => prices, "rollouts" => CodexAgent::Rollout.collect(sandbox, "thread") }
     replay = CodexAgent::Trajectory.new(raw)
     # 38 uncached parent tokens, 6 uncached child tokens, 6 cache reads and 12 output tokens.
-    assert_in_delta 0.000089, replay.usage.cost_usd, 1e-12
-    assert_equal "fixture", replay.usage.cost_source.registry
+    assert_in_delta 0.000089, replay.usage.estimated_cost_usd, 1e-12
     assert_in_delta 0.000051, replay.to_atif.dig(:steps, 1, :metrics, :cost_usd), 1e-12
     prices.delete("child-model")
     replay = CodexAgent::Trajectory.new(raw)
-    assert_nil replay.usage.cost_usd
+    assert_nil replay.usage.estimated_cost_usd
     assert_equal 50, replay.usage.input_tokens
   end
 
