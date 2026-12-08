@@ -52,6 +52,29 @@ class ResultTest < Minitest::Test
     assert_raises(ArgumentError) { build_result.phase_finished(:one) }
   end
 
+  def test_trial_and_phase_durations
+    result = build_result
+    start = Time.utc(2026, 12, 1, 0, 0, 0, 125_000)
+    result.phase_started(:environment_setup, start)
+    assert_nil result.duration
+    assert_nil result.as_json.fetch(:phases).first.fetch(:duration)
+
+    result.phase_finished(:environment_setup, start + 1.25)
+    result.phase_started(:agent, start + 2)
+    result.phase_finished(:agent, start + 5.75)
+    result.phase_started(:verifier, start + 6)
+    result.phase_finished(:verifier, start + 8.25)
+
+    data = JSON.parse(JSON.generate(result.as_json), symbolize_names: true)
+    assert_equal 8.3, data.fetch(:duration)
+    assert_equal [ 1.3, 3.8, 2.3 ], data.fetch(:phases).map { it.fetch(:duration) }
+    assert_equal data[:duration], (Time.iso8601(data[:finished_at]) - Time.iso8601(data[:started_at])).round(1)
+
+    data[:phases].each { it.delete(:duration) }
+    restored = Lemans::Result.from_json(data)
+    assert_equal [ 1.3, 3.8, 2.3 ], restored.as_json.fetch(:phases).map { it.fetch(:duration) }
+  end
+
   def test_usage_plus
     source = Lemans::Result::CostSource.new(name: :model_registry, model: "m", priced_as: "m", registry: "r")
     first = Lemans::Result::Usage.new(input_tokens: 100, output_tokens: 10, cached_tokens: 50, steps: 3,
@@ -140,7 +163,8 @@ class ResultTest < Minitest::Test
     assert_equal :completed, result.status
     assert_predicate result, :scored?
     assert_in_delta 1.0, result.credit
-    assert_in_delta 12.3, result.duration
+    assert_in_delta 60.0, result.duration
+    assert_in_delta 27.5, Lemans::Result.from_json(data.merge(duration: 27.5)).duration
     assert_equal "abc", result.revision.commit
     assert_equal %i[environment_setup], result.phases.map(&:name)
   end

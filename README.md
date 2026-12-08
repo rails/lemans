@@ -278,7 +278,8 @@ The report is built based on data from `result.json` in each trial.
 | `reasoning_tokens` | Provider-reported reasoning tokens, when available for the full session. |
 | `cost_usd` | Estimated API list price for the work, including subagents. |
 | `billed_cost_usd` | Provider-reported charges when every call has a charge. Subscription CLIs leave this field empty. |
-| `duration`, `agent_duration`, `cli_duration` | Seconds for the complete trial, its agent phases, and the executor command running the CLI. Agent phases also cover session preparation and evidence collection. |
+| `duration` | Wall-clock seconds from the first phase’s start to the last phase's finish, including setup, agent execution, verification, and time between phases. |
+| `phases[].duration` | Wall-clock seconds from that phase's `started_at` to its `finished_at`, rounded to one decimal place. An unfinished phase has a null duration. |
 
 
 ### 6. Extensions

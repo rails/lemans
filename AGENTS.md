@@ -38,7 +38,7 @@ Boundary rules:
 - No single-purpose helper modules (a module wrapping one validation is an anti-pattern) — make such helpers private methods of the class that uses them. Same for shared conversion modules: only generic value parsing belongs in `Config::Conversion`; feature-specific validation (restore paths) lives on the section that owns the feature.
 - Prefer mutable value containers: `Struct.new(..., keyword_init: true)` updated via writers, not `Data` with `#with`.
 - No unit suffixes in names: `duration`, not `duration_sec` — the unit is implied by convention (seconds, megabytes).
-- Persisted formats are wire contracts, not code. The schema may evolve deliberately — every result.json carries a `lemans_version` stamp — but readers (`Result.from_json`) must keep backward-compat hooks so new lemans always reads old runs (`duration_sec`, `bench:`, hash-shaped phases). Use `#as_json` for the JSON protocol, never `#to_h`.
+- Persisted formats are wire contracts, not code. The schema may evolve deliberately — every result.json carries a `lemans_version` stamp — but readers (`Result.from_json`) must keep backward-compat hooks so new lemans always reads old runs (`bench:`, hash-shaped phases). Use `#as_json` for the JSON protocol, never `#to_h`.
 
 ## Tests
 

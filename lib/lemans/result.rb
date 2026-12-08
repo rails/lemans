@@ -118,7 +118,8 @@ module Lemans
         {
           name:,
           started_at: started_at.iso8601(6),
-          finished_at: finished_at&.iso8601(6)
+          finished_at: finished_at&.iso8601(6),
+          duration:
         }
       end
 
@@ -305,8 +306,8 @@ module Lemans
         tags:, metadata:, phases: phases.map(&:as_json),
         steps: steps&.map(&:as_json), total_steps:,
         reward:, credit:, features:, outcome: outcome.as_json, usage: usage&.as_json, duration:,
-        started_at: started_at&.iso8601,
-        finished_at: finished_at&.iso8601
+        started_at: started_at&.iso8601(6),
+        finished_at: finished_at&.iso8601(6)
       }.compact
     end
 
@@ -333,9 +334,7 @@ module Lemans
           result.completed!(
             Outcome.from_json(data[:outcome]),
             data[:usage] && Usage.from_json(data[:usage]),
-            # The recorded duration wins over the one derived from phases:
-            # older writers timed a slightly wider span.
-            duration: data[:duration] || data[:duration_sec]
+            duration: data[:duration]
           )
         end
 
