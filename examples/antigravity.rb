@@ -31,9 +31,6 @@ class AntigravityAgent < Lemans::Agent
   end
 
   def install(task, environment)
-    unless defined?(UnikraftEnvironment) && environment.is_a?(UnikraftEnvironment)
-      raise Lemans::ConfigError, "antigravity requires the unikraft environment"
-    end
     workdir = environment.exec!("realpath -e -- #{Shellwords.escape(task.environment.workdir)}", env: SYSTEM_ENV).output.strip
     protected_dirs = [ ROOT, STATE, "/var/lib/lemans", "/root/.local/bin", *SYSTEM_ENV.fetch("PATH").split(":") ]
     if protected_dirs.any? { |dir| dir == workdir || dir.start_with?(File.join(workdir, "")) || workdir.start_with?("#{dir}/") }

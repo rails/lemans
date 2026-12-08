@@ -17,11 +17,6 @@ class AntigravityTest < Minitest::Test
     @task = load_task
   end
 
-  def test_requires_unikraft
-    assert_predicate AntigravityAgent, :recoverable?
-    assert_raises(Lemans::ConfigError) { @agent.install(@task, TestEnvironment.new) }
-  end
-
   def test_native_transcript
     calling = { "step_index" => 1, "type" => "PLANNER_RESPONSE", "status" => "DONE", "thinking" => "check both",
                 "tool_calls" => [ { "name" => "run_command", "args" => { "CommandLine" => "pwd" } }, { "name" => "read_file", "args" => "/app/a" } ] }
