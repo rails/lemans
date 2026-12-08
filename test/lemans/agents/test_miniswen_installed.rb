@@ -95,12 +95,15 @@ class MiniswenInstalledTest < Minitest::Test
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
   end
 
-  def test_fractional_cost_limit
+  def test_public_network_and_fractional_budget
     agent, task = build_agent
+    agent.profile.environment.network = Lemans::Config::NetworkPolicy.new("public")
     agent.profile.cost_limit = 0.25
     shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
     with_openrouter_key { agent.run(task, shell) }
 
+    assert_includes shell.commands.last, "--public-network"
+    refute_includes shell.commands.last, "--allow-hosts"
     assert_includes shell.commands.last, "--max-cost 0.25"
   end
 
