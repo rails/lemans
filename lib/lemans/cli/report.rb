@@ -8,10 +8,10 @@ module Lemans
     # truth; rows are plain hashes derived from Result records.
     class Report
       COLUMNS = %i[task agent model reward credit completed_steps total_steps features_passed features_total outcome
-                   scored cost_usd steps tokens duration started_at trial tags detail].freeze
-      TABLE_COLUMNS = %i[task agent model reward credit progress features outcome cost_usd steps tokens duration
+                   scored estimated_cost_usd steps tokens duration started_at trial tags detail].freeze
+      TABLE_COLUMNS = %i[task agent model reward credit progress features outcome estimated_cost_usd steps tokens duration
                          trial].freeze
-      NUMERIC_COLUMNS = %i[reward credit progress features cost_usd steps tokens duration].freeze
+      NUMERIC_COLUMNS = %i[reward credit progress features estimated_cost_usd steps tokens duration].freeze
 
       attr_reader :rows, :unreadable, :show_features, :hide_columns
 
@@ -39,7 +39,7 @@ module Lemans
             outcome: result.status,
             scored: result.scored?,
             detail: result.detail,
-            cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimated_cost_usd,
             steps: usage.steps,
             tokens: (usage.input_tokens + usage.output_tokens if usage.input_tokens && usage.output_tokens),
             duration: result.duration,
@@ -184,8 +184,8 @@ module Lemans
       end
 
       def summary(group = rows)
-        costs = group.filter_map { it[:cost_usd] }
-        self.class.tally(group).merge(cost_usd: (costs.sum unless costs.empty?))
+        costs = group.filter_map { it[:estimated_cost_usd] }
+        self.class.tally(group).merge(estimated_cost_usd: (costs.sum unless costs.empty?))
       end
 
       def fractional? = rows.any? { it[:credit] && it[:credit] != it[:reward] }
@@ -220,7 +220,7 @@ module Lemans
               when :model then display(short_model(row[:model]))
               when :progress then progress(row)
               when :duration then self.class.duration_display(row[:duration])
-              when :cost_usd then self.class.cost_display(row[:cost_usd])
+              when :estimated_cost_usd then self.class.cost_display(row[:estimated_cost_usd])
               when :tokens then self.class.tokens_display(row[:tokens])
               when :features then self.class.features_tally(row)&.join("/") || "-"
               when *feature_columns then { true => "✓", false => "✗" }.fetch(self.class.feature_of(row, column), "-")
@@ -291,7 +291,7 @@ module Lemans
       # The rank divides solved by scored, not total: invalid trials measured nothing.
       def stats(group)
         totals = summary(group)
-        cost = totals[:cost_usd] ? format("$%.4f", totals[:cost_usd]) : "cost unknown"
+        cost = totals[:estimated_cost_usd] ? format("$%.4f", totals[:estimated_cost_usd]) : "cost unknown"
         rank = totals[:scored].positive? ? " (#{(100.0 * totals[:solved] / totals[:scored]).round}%)" : ""
         "#{totals[:total]} trials: #{totals[:scored]} scored, #{totals[:invalid]} invalid, " \
           "#{totals[:solved]} solved#{rank}#{mean_credit(group)} · #{cost}" \

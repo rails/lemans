@@ -70,8 +70,8 @@ class MiniswenAdapterTest < Minitest::Test
     assert_predicate resumed.outcome, :completed?
     assert_equal 2, resumed.usage.steps
     raw = JSON.parse(resumed.raw_result)
-    assert_in_delta 0.02, resumed.usage.cost_usd
-    assert_equal resumed.usage.cost_usd, raw.fetch("list_cost_usd")
+    assert_in_delta 0.02, resumed.usage.estimated_cost_usd
+    assert_equal resumed.usage.estimated_cost_usd, raw.fetch("estimated_cost_usd")
     refute_includes raw, "cost_usd"
     assert_nil raw.fetch("billed_cost_usd")
     assert_nil resumed.usage.as_json.fetch(:billed_cost_usd)
@@ -85,10 +85,10 @@ class MiniswenAdapterTest < Minitest::Test
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
-    assert_in_delta 0.02, response.usage.cost_usd
+    assert_in_delta 0.02, response.usage.estimated_cost_usd
     assert_in_delta 0.005, response.usage.billed_cost_usd
     assert_equal 2, response.usage.steps
-    assert_equal "model_registry", JSON.parse(response.raw_result).dig("cost_source", "name")
+    assert_equal "model_registry", JSON.parse(response.raw_result).dig("estimated_cost_source", "name")
     environment = TestEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
     trial = agent.stub(:run, response) { run_trial(task, agent:, environment:) }
     assert_equal :completed, trial.status
@@ -165,7 +165,7 @@ class MiniswenAdapterTest < Minitest::Test
     response, = run_agent(agent, task)
 
     assert_predicate response.outcome, :completed?
-    assert_nil response.usage.cost_usd
+    assert_nil response.usage.estimated_cost_usd
     assert_in_delta 0.003, response.usage.billed_cost_usd
     assert_in_delta 0.003, JSON.parse(response.raw_result).fetch("billed_cost_usd")
   end

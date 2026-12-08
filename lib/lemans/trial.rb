@@ -336,7 +336,7 @@ module Lemans
     def check_cost_limit!
       limit = config.agent.cost_limit
       usage = result.usage
-      cost = usage.billed_cost_usd || usage.cost_usd
+      cost = usage.billed_cost_usd || usage.estimated_cost_usd
       return unless limit && cost && result.scored? && cost > limit
 
       detail = format("spent $%<cost>.4f against a $%<limit>.4f limit", cost:, limit:)

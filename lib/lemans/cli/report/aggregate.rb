@@ -11,7 +11,7 @@ module Lemans
       class Aggregate
         KEYS = %i[task agent model].freeze
         METRICS = %i[score credit features time cost steps tokens].freeze
-        METRIC_SOURCES = { credit: :credit, time: :duration, cost: :cost_usd, steps: :steps, tokens: :tokens }.freeze
+        METRIC_SOURCES = { credit: :credit, time: :duration, cost: :estimated_cost_usd, steps: :steps, tokens: :tokens }.freeze
 
         attr_reader :report, :keys
 
@@ -56,7 +56,7 @@ module Lemans
         end
 
         def to_csv
-          columns = keys + %i[solved attempts credit features_passed features_total duration cost_usd steps tokens]
+          columns = keys + %i[solved attempts credit features_passed features_total duration estimated_cost_usd steps tokens]
           CSV.generate do |csv|
             csv << columns + report.shown_feature_columns
             @groups.each do |group|
@@ -90,7 +90,7 @@ module Lemans
             attempts: group.size,
             credit: mean(task_means(tasks, :credit)),
             duration: median(task_means(tasks, :duration)),
-            cost_usd: mean(task_means(tasks, :cost_usd)),
+            estimated_cost_usd: mean(task_means(tasks, :estimated_cost_usd)),
             steps: mean(task_means(tasks, :steps)),
             tokens: mean(task_means(tasks, :tokens)),
             **features_sum(group),
@@ -120,7 +120,7 @@ module Lemans
           when :credit then mean_display(group[:credit], 2)
           when :features then group[:features_total] ? "#{group[:features_passed]}/#{group[:features_total]}" : "-"
           when :time then Report.duration_display(group[:duration])
-          when :cost then Report.cost_display(group[:cost_usd])
+          when :cost then Report.cost_display(group[:estimated_cost_usd])
           when :steps then mean_display(group[:steps], 1)
           when :tokens then Report.tokens_display(group[:tokens])
           end

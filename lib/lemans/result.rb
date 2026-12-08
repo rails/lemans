@@ -51,7 +51,7 @@ module Lemans
       end
     end
 
-    Usage = Data.define(:input_tokens, :output_tokens, :cached_tokens, :steps, :cost_usd, :billed_cost_usd) do
+    Usage = Data.define(:input_tokens, :output_tokens, :cached_tokens, :steps, :estimated_cost_usd, :billed_cost_usd) do
       def as_json(**) = to_h
 
       # A multistep trial's totals; an unknown step cost makes the sum unknown.
@@ -61,7 +61,7 @@ module Lemans
           output_tokens: sum(output_tokens, other&.output_tokens),
           cached_tokens: sum(cached_tokens, other&.cached_tokens),
           steps: sum(steps, other&.steps),
-          cost_usd: sum(cost_usd, other&.cost_usd),
+          estimated_cost_usd: sum(estimated_cost_usd, other&.estimated_cost_usd),
           billed_cost_usd: sum(billed_cost_usd, other&.billed_cost_usd)
         )
       end
@@ -71,7 +71,7 @@ module Lemans
       end
 
       def self.zero
-        new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, cost_usd: 0.0, billed_cost_usd: 0.0)
+        new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, estimated_cost_usd: 0.0, billed_cost_usd: 0.0)
       end
 
       def self.from_json(data)
@@ -80,7 +80,7 @@ module Lemans
           output_tokens: data[:output_tokens],
           cached_tokens: data[:cached_tokens],
           steps: data[:steps],
-          cost_usd: data[:cost_usd],
+          estimated_cost_usd: data.fetch(:estimated_cost_usd) { data[:cost_usd] },
           billed_cost_usd: data[:billed_cost_usd]
         )
       end

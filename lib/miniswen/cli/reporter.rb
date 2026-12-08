@@ -45,7 +45,7 @@ module Miniswen
 
       def print_summary(result)
         write_assistant(result.messages.last)
-        cost = result.billed_cost_usd || result.list_cost_usd
+        cost = result.billed_cost_usd || result.estimated_cost_usd
         write_block("↳", "steps=#{result.steps} · cost=#{cost ? "$#{cost}" : "unknown"}", :muted)
       end
 

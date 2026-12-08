@@ -87,7 +87,7 @@ module Lemans
           output_tokens: result.output_tokens,
           cached_tokens: result.cached_tokens,
           steps: result.steps,
-          cost_usd: result.list_cost_usd,
+          estimated_cost_usd: result.estimated_cost_usd,
           billed_cost_usd: result.billed_cost_usd
         )
       end

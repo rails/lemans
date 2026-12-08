@@ -33,7 +33,7 @@ class MiniswenAgentTest < Minitest::Test
     # And the instruction made it into the first user turn.
     assert_includes result.messages[1][:content], "List the app directory."
     assert_equal [ Miniswen::Agent::BashTool ], RubyLLM::Test.last_request.tool_classes
-    assert_in_delta 0.02, result.list_cost_usd
+    assert_in_delta 0.02, result.estimated_cost_usd
     assert_equal 200, result.input_tokens
   end
 
@@ -143,7 +143,7 @@ class MiniswenAgentTest < Minitest::Test
 
     assert_equal :cost_limit, result.status
     assert_equal 2, result.steps
-    assert_in_delta 0.02, result.list_cost_usd
+    assert_in_delta 0.02, result.estimated_cost_usd
   end
 
   def test_the_time_limit_stops_the_loop
@@ -208,7 +208,7 @@ class MiniswenAgentTest < Minitest::Test
 
     assert_equal :submitted, result.status
     assert_nil result.billed_cost_usd
-    assert_nil result.list_cost_usd
+    assert_nil result.estimated_cost_usd
   end
 
   def test_cache_write_usage
@@ -239,7 +239,7 @@ class MiniswenAgentTest < Minitest::Test
     result = agent.run("task")
 
     assert_equal :submitted, result.status
-    assert_nil result.list_cost_usd
+    assert_nil result.estimated_cost_usd
   end
 
   def test_a_free_openrouter_model_is_priced_at_zero_not_unknown
@@ -258,8 +258,8 @@ class MiniswenAgentTest < Minitest::Test
     catalog_model = RubyLLM::Model.new(PRICED_MODEL.to_h.merge(provider: "openrouter", id: "anthropic/test"))
     result = RubyLLM.models.stub(:find, catalog_model) { agent.run("task") }
 
-    assert_in_delta 0.02, result.list_cost_usd
-    assert_equal "openrouter/anthropic/test", result.cost_source.priced_as
+    assert_in_delta 0.02, result.estimated_cost_usd
+    assert_equal "openrouter/anthropic/test", result.estimated_cost_source.priced_as
     assert_in_delta 0.0133, result.billed_cost_usd
 
     build_agent
@@ -267,7 +267,7 @@ class MiniswenAgentTest < Minitest::Test
     result = agent.run("task")
 
     assert_nil result.billed_cost_usd
-    assert_in_delta 0.02, result.list_cost_usd
+    assert_in_delta 0.02, result.estimated_cost_usd
   end
 
   def test_discounted_calls_count_at_the_billed_price
@@ -279,7 +279,7 @@ class MiniswenAgentTest < Minitest::Test
     assert_equal 3, result.steps
     raw = JSON.parse(JSON.generate(result.to_h))
     refute_includes raw, "cost_usd"
-    assert_in_delta 0.03, raw.fetch("list_cost_usd")
+    assert_in_delta 0.03, raw.fetch("estimated_cost_usd")
     assert_equal 0.0, raw.fetch("billed_cost_usd")
   end
 
@@ -293,9 +293,9 @@ class MiniswenAgentTest < Minitest::Test
     assert_equal result.status, restored.status
     assert_equal result.submission, restored.submission
     assert_equal result.steps, restored.steps
-    assert_equal result.list_cost_usd, restored.list_cost_usd
+    assert_equal result.estimated_cost_usd, restored.estimated_cost_usd
     assert_equal result.billed_cost_usd, restored.billed_cost_usd
-    assert_equal result.cost_source, restored.cost_source
+    assert_equal result.estimated_cost_source, restored.estimated_cost_source
     assert_equal result.input_tokens, restored.input_tokens
     # Message keys come back as the loop produced them: symbols everywhere,
     # except tool-call arguments, which keep their provider-style string keys.
@@ -319,8 +319,8 @@ class MiniswenAgentTest < Minitest::Test
     stub_llm(SUBMIT)
     result = RubyLLM.config.stub(:ollama_api_base, "http://localhost:11434/v1") { agent.run("task") }
 
-    assert_in_delta 0.0, result.list_cost_usd
-    source = result.cost_source
+    assert_in_delta 0.0, result.estimated_cost_usd
+    source = result.estimated_cost_source
 
     assert_equal :local_provider, source.name
     assert_equal "ollama/qwen3:8b ($0.00, local)", source.priced_as
@@ -447,7 +447,7 @@ class MiniswenAgentTest < Minitest::Test
     assert_equal :submitted, result.status
 
     build_agent(model: "ollama/qwen3:8b#high")
-    source = agent.send(:cost_source)
+    source = agent.send(:estimated_cost_source)
 
     assert_equal "ollama/qwen3:8b#high", source.model
     assert_equal "ollama/qwen3:8b ($0.00, local)", source.priced_as
@@ -584,7 +584,7 @@ class MiniswenAgentTest < Minitest::Test
     # The earlier part's budget carries over.
     assert_equal 2, result.steps
     assert_equal 200, result.input_tokens
-    assert_in_delta 0.02, result.list_cost_usd
+    assert_in_delta 0.02, result.estimated_cost_usd
 
     spent = Miniswen::Agent::Result.from_h(JSON.parse(JSON.generate(history.to_h)))
     build_agent(max_steps: 1)
@@ -592,16 +592,16 @@ class MiniswenAgentTest < Minitest::Test
     assert_equal :step_limit, agent.run(history: spent).status
   end
 
-  def test_resume_uses_billed_total_or_list_total
+  def test_resume_uses_billed_total_or_estimated_total
     build_agent(max_steps: 2)
     stub_llm({ cmd: "true", reported_cost: 0.0042 }, "true")
     raw = JSON.parse(JSON.generate(agent.run("task").to_h))
     history = Miniswen::Agent::Result.from_h(raw)
 
-    assert_equal %w[billed_cost_usd list_cost_usd], raw.keys.grep(/cost_usd$/).sort
+    assert_equal %w[billed_cost_usd estimated_cost_usd], raw.keys.grep(/cost_usd$/).sort
     refute_includes raw, "pricing"
     assert_nil history.billed_cost_usd
-    assert_in_delta 0.02, history.list_cost_usd
+    assert_in_delta 0.02, history.estimated_cost_usd
     build_agent(max_cost: 0.015)
     assert_equal :cost_limit, agent.run(history:).status
 

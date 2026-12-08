@@ -120,7 +120,7 @@ class MiniswenTrajectoryTest < Minitest::Test
     result = Miniswen::Agent::Result.from_h(
       status: "format_error", submission: nil, steps: 0,
       messages: [ { role: "tool", tool_call_id: "call_1", content: "{}" } ],
-      cost_source: nil, input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, list_cost_usd: 0.0
+      estimated_cost_source: nil, input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, estimated_cost_usd: 0.0
     )
 
     trajectory = as_json(trajectory_for(result))

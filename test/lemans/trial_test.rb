@@ -63,7 +63,7 @@ class TrialTest < Minitest::Test
       assert_equal :completed, result.status
       assert_predicate result, :scored?
       assert_in_delta 1.0, result.reward
-      assert_in_delta 0.0, result.usage.cost_usd
+      assert_in_delta 0.0, result.usage.estimated_cost_usd
       assert_equal "oracle", result.agent
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
@@ -207,7 +207,7 @@ class TrialTest < Minitest::Test
     task.config.agent.cost_limit = 1.0
     agent = Lemans::Agents::Nop.new(profile: task.config.agent)
     run = lambda do |billed|
-      usage = Lemans::Result::Usage.zero.with(cost_usd: 2.0, billed_cost_usd: billed)
+      usage = Lemans::Result::Usage.zero.with(estimated_cost_usd: 2.0, billed_cost_usd: billed)
       response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage:)
       agent.stub(:run, response) { run_trial(task, agent:, environment: sandbox) }
     end

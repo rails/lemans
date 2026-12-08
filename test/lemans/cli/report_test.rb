@@ -15,7 +15,7 @@ class CLIReportTest < Minitest::Test
     result.phase_started(:agent, started)
     result.phase_finished(:agent, started + duration)
 
-    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, cost_usd: cost, billed_cost_usd: nil, **tokens)
+    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, estimated_cost_usd: cost, billed_cost_usd: nil, **tokens)
     result.completed!(Lemans::Result::Outcome.new(outcome, detail), usage)
     result.graded!(reward, credit:) unless reward.nil?
     store.save(result)
@@ -40,7 +40,7 @@ class CLIReportTest < Minitest::Test
       report = Lemans::CLI::Report.load(store)
       rows = report.to_rows
 
-      assert_equal %w[task agent model reward credit outcome cost_usd steps tokens duration trial], rows.first
+      assert_equal %w[task agent model reward credit outcome estimated_cost_usd steps tokens duration trial], rows.first
       assert_includes rows.flatten, "hello-world__aaa"
 
       solved = rows.find { it.include?("hello-world__aaa") }
@@ -49,7 +49,7 @@ class CLIReportTest < Minitest::Test
       assert_equal "1.0K", solved[rows.first.index("tokens")]
       assert_equal "1", solved[rows.first.index("credit")]
       assert_equal "10s", solved[rows.first.index("duration")]
-      assert_equal "$0.0001", solved[rows.first.index("cost_usd")]
+      assert_equal "$0.0001", solved[rows.first.index("estimated_cost_usd")]
 
       partial = rows.find { it.include?("other-task__ccc") }
 
@@ -168,35 +168,35 @@ class CLIReportTest < Minitest::Test
 
   def test_the_flat_report_sorts_numbers_descending_with_missing_values_last
     rows = [
-      { task: "a-task", cost_usd: 0.01 },
-      { task: "b-task", cost_usd: nil },
-      { task: "c-task", cost_usd: 0.05 }
+      { task: "a-task", estimated_cost_usd: 0.01 },
+      { task: "b-task", estimated_cost_usd: nil },
+      { task: "c-task", estimated_cost_usd: 0.05 }
     ]
     report = Lemans::CLI::Report.new(rows)
-    tasks = report.order_by!("cost_usd").to_rows.drop(1).map(&:first)
+    tasks = report.order_by!("estimated_cost_usd").to_rows.drop(1).map(&:first)
 
     assert_equal %w[c-task a-task b-task], tasks
     assert_raises(Lemans::ConfigError) { report.order_by!("nope") }
-    assert_raises(Lemans::ConfigError) { report.order_by!("cost_usd-nope") }
+    assert_raises(Lemans::ConfigError) { report.order_by!("estimated_cost_usd-nope") }
     assert_raises(Lemans::ConfigError) { report.order_by!("") }
   end
 
   def test_the_flat_report_sorts_by_several_columns
     rows = [
-      { task: "a-task", trial: "1", reward: 1.0, cost_usd: 0.01, features: { "auto-join" => true } },
-      { task: "b-task", trial: "2", reward: 1.0, cost_usd: 0.05, features: { "auto-join" => false } },
-      { task: "a-task", trial: "3", reward: 0.0, cost_usd: 0.02, features: { "auto-join" => true } },
-      { task: "b-task", trial: "4", reward: nil, cost_usd: 0.03, features: nil }
+      { task: "a-task", trial: "1", reward: 1.0, estimated_cost_usd: 0.01, features: { "auto-join" => true } },
+      { task: "b-task", trial: "2", reward: 1.0, estimated_cost_usd: 0.05, features: { "auto-join" => false } },
+      { task: "a-task", trial: "3", reward: 0.0, estimated_cost_usd: 0.02, features: { "auto-join" => true } },
+      { task: "b-task", trial: "4", reward: nil, estimated_cost_usd: 0.03, features: nil }
     ]
     report = Lemans::CLI::Report.new(rows)
     trials = ->(spec) { report.order_by!(spec).rows.map { it[:trial] } }
 
-    assert_equal %w[2 1 3 4], trials.("reward-cost_usd")
-    assert_equal %w[1 2 3 4], trials.("reward-^cost_usd")
-    assert_equal %w[3 2 1 4], trials.("^reward-cost_usd")
+    assert_equal %w[2 1 3 4], trials.("reward-estimated_cost_usd")
+    assert_equal %w[1 2 3 4], trials.("reward-^estimated_cost_usd")
+    assert_equal %w[3 2 1 4], trials.("^reward-estimated_cost_usd")
     assert_equal %w[3 1 2 4], trials.("task-^reward")
     assert_equal %w[2 4 1 3], trials.("^task-reward")
-    assert_equal %w[1 3 2 4], trials.("feat:auto-join-^cost_usd")
+    assert_equal %w[1 3 2 4], trials.("feat:auto-join-^estimated_cost_usd")
   end
 
   def test_the_progress_column_appears_only_for_multistep_trials
@@ -273,7 +273,7 @@ class CLIReportTest < Minitest::Test
     rows = [ { task: "a-task", trial: "a-task__a", reward: 1.0, features: { "auto-join" => true } } ]
     report = Lemans::CLI::Report.new(rows, show_features: true, hide_columns: "steps-tokens-nope-feat:auto-join--trial-^")
 
-    assert_equal %w[task agent model reward features outcome cost_usd duration], report.to_rows.first
+    assert_equal %w[task agent model reward features outcome estimated_cost_usd duration], report.to_rows.first
     assert_includes report.to_csv.lines.first, "tokens"
     assert_includes Lemans::CLI::Report.new(rows, hide_columns: "").to_rows.first, "trial"
   end
@@ -310,13 +310,13 @@ class CLIReportTest < Minitest::Test
     Dir.mktmpdir do |dir|
       store = Lemans::Stores::FS.new(dir)
       store_result(store, trial: "a__1", task: "a", cost: nil)
-      assert_nil Lemans::CLI::Report.load(store).summary[:cost_usd]
+      assert_nil Lemans::CLI::Report.load(store).summary[:estimated_cost_usd]
 
       store_result(store, trial: "b__1", task: "b", cost: 0.25)
       store_result(store, trial: "c__1", task: "c", cost: 0.50)
       report = Lemans::CLI::Report.load(store, skip_invalid: true)
 
-      assert_in_delta 0.75, report.summary[:cost_usd]
+      assert_in_delta 0.75, report.summary[:estimated_cost_usd]
       assert_equal [ "3 trials: 3 scored, 0 invalid, 3 solved (100%) · $0.7500" ], report.summary_lines
     end
   end
