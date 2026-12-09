@@ -33,9 +33,9 @@ class TrialVerifierTest < Minitest::Test
 
   def verify(env, config: load_config, evidence: {})
     task = load_task(config)
-    patch = Lemans::Trial::Patch.new(task, env)
-    patch.seal!
-    verification = Lemans::Trial::Verifier.new(task, env, patch).verify! do |file, path|
+    snapshot = Lemans::Trial::Snapshot.new(task, env)
+    snapshot.capture!
+    verification = Lemans::Trial::Verifier.new(task, env, snapshot).verify! do |file, path|
       evidence[path] = file.read
     end
     [ verification, evidence ]
