@@ -3,6 +3,10 @@
 require "set"
 
 class ClaudeCodeAgent::Trajectory
+  DETAIL_COUNTERS = { "uncached_input_tokens" => "inputTokens", "cache_write_tokens" => "cacheCreationInputTokens",
+                      "cache_write_5m_tokens" => "cacheCreationEphemeral5mInputTokens", "cache_write_1h_tokens" => "cacheCreationEphemeral1hInputTokens",
+                      "reasoning_tokens" => "thinkingTokens", "web_search_requests" => "webSearchRequests", "web_fetch_requests" => "webFetchRequests" }.freeze
+
   attr_accessor :session_id
   attr_reader :steps, :estimated_cost_source
 
@@ -12,6 +16,7 @@ class ClaudeCodeAgent::Trajectory
     @session_id = result["atif_session_id"] || result["session_id"]
     @steps = []
     @messages = {}
+    @response_models = {}
     @usage_by_message = {}
     @calls = {}
     @completed = Set.new
@@ -71,7 +76,92 @@ class ClaudeCodeAgent::Trajectory
                               estimated_cost_usd: totals.dig(:extra, :estimated_cost_usd), billed_cost_usd: @result["billed_cost_usd"])
   end
 
+  def model_usage
+    rows = recorded_model_usage.transform_values(&:dup)
+    base = @result["recovery_tokens"]
+    prior = base&.fetch("prior_model_usage", nil) || {}
+    prior.each { |model, counts| rows[model] ||= counts.transform_keys(&:to_sym) }
+    reported = @result.fetch("modelUsage", {})
+    receipt_fields = receipt_tokens.to_h.keys
+    rows.except(*reported.keys).each do |model, row|
+      receipt_fields.each { |field| row[field.to_sym] = prior.dig(model, field) }
+    end
+    reported.each do |model, entry|
+      row = rows[model] ||= Lemans::Result::Usage.from_json(billed_cost_usd: @billed_call_cost_usd).as_json
+      tokens = receipt_tokens(model:).to_h
+      row.merge!(detail_totals(row, tokens))
+      row.merge!(tokens.slice("input_tokens", "output_tokens", "cached_tokens").transform_keys(&:to_sym))
+      cost = receipt_model_cost(model, entry, base, prior[model])
+      row[:estimated_cost_usd] = cost unless cost.nil?
+    end
+    if rows.one?
+      rows.values.first.merge!(result_usage.compact)
+    elsif rows.size > 1
+      result_usage.compact.each do |field, total|
+        missing, measured = rows.values.partition { it[field].nil? }
+        remainder = total - measured.sum { it.fetch(field) }
+        next if remainder.zero? || (total.is_a?(Float) && remainder.abs <= total.abs * 1e-12)
+        if missing.one? && remainder.positive?
+          missing.first[field] = remainder
+        elsif missing.empty? || remainder.negative?
+          rows.each_value { it[field] = nil }
+        end
+      end
+    end
+    rows.except(nil)
+  end
+
+  def result_usage
+    recorded = sum_message_usage(recorded_model_usage.values)
+    details = detail_totals(recorded, receipt_tokens.to_h)
+    models = @result.fetch("modelUsage", {}).values
+    DETAIL_COUNTERS.each do |field, native|
+      details[field.to_sym] = nil if !details.key?(field.to_sym) && models.any? { it.key?(native) }
+    end
+    usage.as_json.merge(details)
+  end
+
   private
+
+  def recorded_model_usage
+    @recorded_model_usage ||= begin
+      calls = @steps.select { it[:llm_call_count] == 1 }
+      calls.group_by { @response_models[it[:step_id]] }.transform_values do |steps|
+        messages = steps.map do |step|
+          metrics = step[:metrics] || {}
+          { input_tokens: metrics[:prompt_tokens], output_tokens: metrics[:completion_tokens], cached_tokens: metrics[:cached_tokens],
+            steps: 1, estimated_cost_usd: metrics.dig(:extra, :estimated_cost_usd), billed_cost_usd: @billed_call_cost_usd }.merge(call_details(step))
+        end
+        sum_message_usage(messages)
+      end
+    end
+  end
+
+  def sum_message_usage(messages)
+    messages.flat_map(&:keys).uniq.to_h do |field|
+      counts = messages.map { it[field] }
+      [ field, (counts.sum if counts.all?) ]
+    end
+  end
+
+  def detail_totals(recorded, receipt)
+    details = recorded.slice(*DETAIL_COUNTERS.keys.map(&:to_sym))
+    counts = receipt.slice("input_tokens", "output_tokens", "cached_tokens")
+    if counts.any? { |key, value| recorded[key.to_sym] != value } || (@missing_children && !counts.key?("input_tokens"))
+      details.transform_values! { nil }
+    end
+    details.merge(receipt.slice(*DETAIL_COUNTERS.keys).transform_keys(&:to_sym))
+  end
+
+  def call_details(step)
+    native = @usage_by_message.fetch(step.dig(:extra, :message_id) || step[:step_id], {})
+    { uncached_input_tokens: native["input_tokens"], cache_write_tokens: native["cache_creation_input_tokens"],
+      cache_write_5m_tokens: native.dig("cache_creation", "ephemeral_5m_input_tokens"),
+      cache_write_1h_tokens: native.dig("cache_creation", "ephemeral_1h_input_tokens"),
+      reasoning_tokens: native.dig("output_tokens_details", "thinking_tokens"),
+      web_search_requests: native.dig("server_tool_use", "web_search_requests"),
+      web_fetch_requests: native.dig("server_tool_use", "web_fetch_requests") }.compact
+  end
 
   def step(event, source)
     identity = { is_sidechain: event.fetch("isSidechain", false), agent_id: event["agentId"] }.compact
@@ -92,10 +182,12 @@ class ClaudeCodeAgent::Trajectory
       turn[:extra].merge!({ message_id: id, cwd: event["cwd"], request_id: event["requestId"] }.compact)
       @messages[id] = turn if id
     end
+    @response_models[turn[:step_id]] ||= message["model"] || (@model unless event["isSidechain"])
     turn[:extra][:stop_reason] = message["stop_reason"] if message["stop_reason"]
     if turn[:llm_call_count].positive? && message["usage"].is_a?(Hash) && message["usage"].any?
       usage = message["usage"]
-      usage = @usage_by_message[id] = @usage_by_message.fetch(id, {}).merge(usage) if id
+      key = id || turn.fetch(:step_id)
+      usage = @usage_by_message[key] = @usage_by_message.fetch(key, {}).merge(usage)
       turn[:metrics] = metrics(usage, turn[:model_name])
     end
 
@@ -224,27 +316,52 @@ class ClaudeCodeAgent::Trajectory
     result.fetch("modelUsage", {}).any? { |_, entry| entry["costBasis"] != "list" }
   end
 
-  def receipt_tokens
-    models = @result.fetch("modelUsage", {}).values
+  def receipt_tokens(model: nil)
+    reported = @result.fetch("modelUsage", {})
+    models = model ? [ reported.fetch(model) ] : reported.values
     return if models.empty?
 
     base = @result["recovery_tokens"]
     return if @result["recovery_cost"] && !base
-    prior = base&.fetch("prior_usage")
-    restored = base&.fetch("checkpoint_models", {})&.values || []
-    fields = { "input_tokens" => "inputTokens", "cached_tokens" => "cacheReadInputTokens", "cache_write_tokens" => "cacheCreationInputTokens",
-               "output_tokens" => "outputTokens", "reasoning_tokens" => "thinkingTokens" }
+    return if model && base && !base["prior_model_usage"]
+    prior = if model && base
+      base.fetch("prior_model_usage").fetch(model) { Hash.new(0) }
+    else
+      base&.fetch("prior_usage")
+    end
+    checkpoint = base&.fetch("checkpoint_models", {}) || {}
+    restored = model ? checkpoint.values_at(model).compact : checkpoint.values
+    fields = DETAIL_COUNTERS.merge("cached_tokens" => "cacheReadInputTokens", "output_tokens" => "outputTokens")
     counts = fields.filter_map do |field, key|
       next unless (models + restored).all? { it[key].is_a?(Integer) }
 
       delta = models.sum { it.fetch(key) } - restored.sum { it.fetch(key) }
       [ field, delta ] unless delta.negative?
     end.to_h
-    prompt = [ counts.delete("input_tokens"), counts["cached_tokens"], counts["cache_write_tokens"] ]
+    prompt = counts.values_at("uncached_input_tokens", "cached_tokens", "cache_write_tokens")
     counts["input_tokens"] = prompt.sum if prompt.all?
     return counts unless base
 
+    if !prior.key?("uncached_input_tokens") && prior.values_at("input_tokens", "cached_tokens", "cache_write_tokens").all?
+      prior = prior.merge("uncached_input_tokens" => prior["input_tokens"] - prior["cached_tokens"] - prior["cache_write_tokens"])
+    end
     counts.filter_map { |field, count| [ field, prior[field] + count ] if prior[field] }.to_h
+  end
+
+  def receipt_model_cost(model, entry, base, prior)
+    return if @result["recovery_cost"] && !base&.key?("prior_model_usage")
+
+    if self.class.list_receipt?(@result)
+      return unless entry["costUSD"]
+      checkpoint = base&.dig("checkpoint_models", model)
+      return if checkpoint && !checkpoint["costUSD"]
+      delta = entry["costUSD"] - checkpoint&.fetch("costUSD").to_f
+    elsif self.class.reprice_receipt?(@result)
+      delta = reprice_receipt(model, entry, @result["recovery_cost"])
+    end
+    return unless delta && delta >= 0
+    return delta unless prior
+    prior["estimated_cost_usd"] + delta if prior["estimated_cost_usd"]
   end
 
   def new_calls(recovery)

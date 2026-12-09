@@ -176,7 +176,8 @@ class CodexAgent < Lemans::Agent
     outcome = Lemans::Result::Outcome.new(error ? :agent_error : status, error)
     result["outcome"] = outcome.status.to_s
     result["error"] = error if error
-    result["usage"] = usage.as_json
+    result["usage"] = trajectory.result_usage
+    result["model_usage"] = trajectory.model_usage
     result["estimated_cost_usd"] = usage.estimated_cost_usd
     result["billed_cost_usd"] = usage.billed_cost_usd
     Response.new(outcome:, error:, usage:, trajectory:, raw_result: result)

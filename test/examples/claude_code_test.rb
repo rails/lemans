@@ -96,6 +96,34 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal %w[4000 4000 4096], @environment.launch_env.values_at("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS")
   end
 
+  def test_usage_by_model_includes_receipted_subagent
+    counts = { "inputTokens" => 3, "cacheReadInputTokens" => 5, "cacheCreationInputTokens" => 2, "outputTokens" => 1,
+               "costBasis" => "list", "costUSD" => 0.02, "cacheCreationEphemeral5mInputTokens" => 2,
+               "cacheCreationEphemeral1hInputTokens" => 0, "thinkingTokens" => 0, "webSearchRequests" => 0 }
+    @environment.sessions["-app/SESSION.jsonl"] = JSON.generate(assistant("one"))
+    @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.07, usage: { output_tokens: 1 },
+                            subagent_stats: { spawned: 1 }, modelUsage: { "test-model" => counts,
+                            "child-model" => counts.merge("inputTokens" => 10, "outputTokens" => 4, "costUSD" => 0.05, "thinkingTokens" => 3,
+                                                         "cacheCreationEphemeral5mInputTokens" => 0, "cacheCreationEphemeral1hInputTokens" => 2,
+                                                         "webSearchRequests" => 1) } }
+    response = @agent.run(@task, @environment)
+    raw = JSON.parse(response.raw_result)
+
+    assert_equal({ "output_tokens" => 1 }, raw.fetch("native_usage"))
+    core = response.usage.as_json.transform_keys(&:to_s)
+    assert_equal core, raw.fetch("usage").slice(*core.keys)
+    assert_equal [ 27, 5, 10 ], raw.fetch("usage").fetch_values("input_tokens", "output_tokens", "cached_tokens")
+    models = raw.fetch("model_usage")
+    assert_equal [ 10, 1, 5, 0.02 ], models.fetch("test-model").fetch_values("input_tokens", "output_tokens", "cached_tokens", "estimated_cost_usd")
+    assert_equal [ 17, 4, 5, 0.05 ], models.fetch("child-model").fetch_values("input_tokens", "output_tokens", "cached_tokens", "estimated_cost_usd")
+    assert_nil models.fetch("child-model").fetch("steps")
+    details = %w[uncached_input_tokens cache_write_tokens cache_write_5m_tokens cache_write_1h_tokens reasoning_tokens web_search_requests]
+    assert_equal [ 13, 4, 2, 2, 3, 1 ], raw.fetch("usage").fetch_values(*details)
+    assert_equal [ 3, 2, 2, 0, 0, 0 ], models.fetch("test-model").fetch_values(*details)
+    assert_equal [ 10, 2, 0, 2, 3, 1 ], models.fetch("child-model").fetch_values(*details)
+    refute raw.fetch("usage").key?("web_fetch_requests")
+  end
+
   def test_native_recovery
     @profile.step_limit = 1
     @profile.timeout = 90
@@ -258,7 +286,8 @@ class ClaudeCodeTest < Minitest::Test
                   content: [ { type: "thinking", thinking: "think" }, { type: "text", text: "go" } ], usage: { output_tokens: 1 } } }
     call = { type: "tool_use", id: "call", name: "Read", input: { file_path: "/app/file" } }
     chunk = assistant.merge(uuid: "a2", timestamp: "3", message: assistant[:message].merge(content: [ call ],
-                            usage: { input_tokens: 5, cache_creation_input_tokens: 4, cache_read_input_tokens: 8, output_tokens: 7 }))
+                            usage: { input_tokens: 5, cache_creation_input_tokens: 4, cache_read_input_tokens: 8, output_tokens: 7,
+                                     server_tool_use: { web_fetch_requests: 1 } }))
     observation = { type: "user", uuid: "u", timestamp: "5", toolUseResult: { stdout: "one" }, message: { content: [
       { type: "tool_result", tool_use_id: "call", content: "one" }, { type: "text", text: " revision\n" }
     ] } }
@@ -270,6 +299,10 @@ class ClaudeCodeTest < Minitest::Test
     atif = response.trajectory.to_atif
     steps = atif[:steps]
 
+    raw = JSON.parse(response.raw_result)
+    assert_equal [ 7, 4, nil ], raw.fetch("usage").fetch_values("uncached_input_tokens", "cache_write_tokens", "web_fetch_requests")
+    assert_equal 1, raw.dig("model_usage", "main", "web_fetch_requests")
+    refute raw.fetch("model_usage").fetch("child").key?("web_fetch_requests")
     assert_equal %w[user agent agent user], steps.map { it[:source] }
     assert_equal "  fix it\n", steps.first[:message]
     assert_equal " revision\n", steps.last[:message]
@@ -327,17 +360,26 @@ class ClaudeCodeTest < Minitest::Test
 
   def test_recovery_replays_the_same_native_token_delta_in_memory_and_from_json
     row = { "inputTokens" => 3, "cacheReadInputTokens" => 10, "cacheCreationInputTokens" => 4, "outputTokens" => 2, "costBasis" => "list" }
+    row.merge!("thinkingTokens" => 0, "cacheCreationEphemeral1hInputTokens" => 0)
+    initial_child = row.merge("inputTokens" => 11, "outputTokens" => 4, "thinkingTokens" => 2, "cacheCreationEphemeral1hInputTokens" => 3)
+    restored_child = row.merge("inputTokens" => 4, "thinkingTokens" => 1, "cacheCreationEphemeral1hInputTokens" => 1)
     @environment.sessions = { "-app/SESSION.jsonl" => [ assistant("old"), { type: "cost-state", totalCostUSD: 0.1,
-      modelUsage: { "test-model" => row } } ].map { JSON.generate(it) }.join("\n") + "\n" }
-    @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.1, modelUsage: { "test-model" => row } }
+      modelUsage: { "test-model" => row, "child" => restored_child } } ].map { JSON.generate(it) }.join("\n") + "\n" }
+    @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.1, modelUsage: { "test-model" => row, "child" => initial_child } }
     initial = @agent.run(@task, @environment)
     resumed = TestClaudeEnvironment.new
     resumed.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("new")) }
-    resumed.report = { type: "result", subtype: "success", total_cost_usd: 0.2, modelUsage: { "test-model" => row.merge("inputTokens" => 7) } }
+    resumed.report = { type: "result", subtype: "success", total_cost_usd: 0.2, modelUsage: { "test-model" => row.merge("inputTokens" => 7),
+                       "child" => restored_child.merge("inputTokens" => 6, "thinkingTokens" => 2, "cacheCreationEphemeral1hInputTokens" => 2) } }
     response = @agent.run(@task, resumed, history: initial.raw_result)
 
     assert_nil response.error
-    assert_equal 21, response.usage.input_tokens
+    assert_equal 48, response.usage.input_tokens
+    raw = JSON.parse(response.raw_result)
+    models = raw.fetch("model_usage")
+    assert_equal({ "test-model" => 21, "child" => 27 }, models.transform_values { it.fetch("input_tokens") })
+    assert_equal [ 20, 3, 4 ], raw.fetch("usage").fetch_values("uncached_input_tokens", "reasoning_tokens", "cache_write_1h_tokens")
+    assert_equal [ 13, 3, 4 ], models.fetch("child").fetch_values("uncached_input_tokens", "reasoning_tokens", "cache_write_1h_tokens")
     assert_equal response.usage, ClaudeCodeAgent::Trajectory.new(JSON.parse(response.raw_result)).usage
   end
 

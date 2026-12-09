@@ -73,7 +73,8 @@ class ClaudeCodeAgent < Lemans::Agent
     if prior
       remaining -= prior.elapsed if timeout.positive?
       if timeout.positive? && remaining <= 0
-        return Response.new(outcome: Lemans::Result::Outcome.new(:agent_timeout), usage: prior.usage, trajectory: prior.trajectory, raw_result: prior.result)
+        return Response.new(outcome: Lemans::Result::Outcome.new(:agent_timeout), usage: prior.usage, trajectory: prior.trajectory,
+                            raw_result: result_with_usage(prior.result, prior.trajectory))
       end
       prior.restore(environment, PROJECTS)
     end
@@ -119,7 +120,7 @@ class ClaudeCodeAgent < Lemans::Agent
     raw["estimated_cost_source"] = trajectory.estimated_cost_source
     raw["billed_cost_usd"] = usage.billed_cost_usd
     Response.new(outcome: Lemans::Result::Outcome.new(status || :agent_error, error), usage:,
-                 trajectory: (trajectory unless trajectory.steps.empty?), raw_result: raw, error:)
+                 trajectory: (trajectory unless trajectory.steps.empty?), raw_result: result_with_usage(raw, trajectory), error:)
   end
 
   class Response < Lemans::Agent::Response
@@ -127,6 +128,12 @@ class ClaudeCodeAgent < Lemans::Agent
   end
 
   private
+
+  def result_with_usage(raw, trajectory)
+    raw = raw.dup
+    raw["native_usage"] = raw.delete("usage") if raw.key?("usage") && !raw.key?("model_usage")
+    raw.merge("usage" => trajectory.result_usage, "model_usage" => trajectory.model_usage)
+  end
 
   def session_files(environment, id)
     listing = environment.exec!("if [ -d #{PROJECTS} ]; then find #{PROJECTS} -type f -name '*.jsonl' -print0; fi")

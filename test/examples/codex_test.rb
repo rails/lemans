@@ -99,6 +99,28 @@ class CodexAgentTest < Minitest::Test
     end
   end
 
+  def test_model_usage_across_turns
+    names = %w[gpt-6.2-astra-xhigh another-model]
+    turns = names.map.with_index do |name, i|
+      tokens = { "input_tokens" => 10 + i, "output_tokens" => 2, "cached_input_tokens" => 1, "reasoning_output_tokens" => i }
+      [ { "type" => "turn_context", "payload" => { "model" => name } },
+        { "type" => "token_usage_record", "payload" => { "response_id" => "r#{i}", "usage" => tokens,
+          "thread_token_usage" => { "input_tokens" => i.zero? ? 10 : 21, "output_tokens" => 2 * (i + 1), "cached_input_tokens" => i + 1 } } } ]
+    end
+    raw = { "thread_id" => "root", "model" => names.first, "rollouts" => { "root" => turns.flatten } }
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_equal 21, replay.usage.input_tokens
+    assert_equal names.zip([ 10, 11 ]).to_h, replay.model_usage.transform_values { it.fetch(:input_tokens) }
+    assert_equal 1, replay.result_usage.fetch(:reasoning_output_tokens)
+    assert_equal [ 0, 1 ], replay.model_usage.values.map { it.fetch(:reasoning_output_tokens) }
+
+    raw.fetch("rollouts").fetch("root").delete_at(1)
+    replay = CodexAgent::Trajectory.new(raw)
+    assert_equal 21, replay.usage.input_tokens
+    assert_equal 11, replay.model_usage.fetch("another-model").fetch(:input_tokens)
+    assert_nil replay.result_usage.fetch(:reasoning_output_tokens)
+  end
+
   def test_login_snapshot
     profile = Lemans::Config::Agent.new("codex", "m")
     environment = TestCodexEnvironment.new
@@ -160,6 +182,13 @@ class CodexAgentTest < Minitest::Test
     raw = JSON.parse(store.read_artifact(result, "agent.result.json"))
     assert_equal %w[child grandchild thread], raw.fetch("rollouts").keys.sort
     assert_equal 50, raw.dig("usage", "input_tokens")
+    models = raw.fetch("model_usage")
+    assert_equal [ 40, 4, 2, 1 ], models.fetch(config.agent.model.split("#").first).fetch_values("input_tokens", "output_tokens", "cached_tokens", "steps")
+    assert_equal [ 10, 8, 4, 2 ], models.fetch("child-model").fetch_values("input_tokens", "output_tokens", "cached_tokens", "steps")
+    details = %w[reasoning_output_tokens cache_write_input_tokens native_total_tokens]
+    assert_equal [ 6, 0, 62 ], raw.fetch("usage").fetch_values(*details)
+    assert_equal [ 4, 0, 18 ], models.fetch("child-model").fetch_values(*details)
+    assert_equal raw.fetch("usage").keys.sort, models.fetch("child-model").keys.sort
     assert_nil raw.fetch("billed_cost_usd")
     assert_equal raw.fetch("usage").fetch_values("billed_cost_usd", "estimated_cost_usd"), raw.fetch_values("billed_cost_usd", "estimated_cost_usd")
     assert_equal 2.5, raw.dig("timing", "executor_elapsed_seconds")
@@ -229,6 +258,7 @@ class CodexAgentTest < Minitest::Test
     assert_nil response.usage.steps
     raw = JSON.parse(response.raw_result)
     assert_nil raw.fetch("usage").fetch("billed_cost_usd")
+    assert_equal raw.fetch("usage"), raw.fetch("model_usage").fetch("test-model")
     assert_equal response.usage, CodexAgent::Trajectory.new(raw).usage
   end
 
@@ -381,7 +411,8 @@ class CodexAgentTest < Minitest::Test
     item = ->(type, **fields) { { type: "response_item", payload: { type:, **fields } } }
     message = ->(role, text) { item.call("message", role:, content: [ { text: } ]) }
     usage = lambda do |id, input|
-      total = { input_tokens: input, output_tokens: 4, cached_input_tokens: 2 }
+      total = { input_tokens: input, output_tokens: 4, cached_input_tokens: 2, cache_write_input_tokens: 0,
+                reasoning_output_tokens: 2, total_tokens: input + 4 }
       { type: "token_usage_record", payload: { thread_id: id, response_id: "#{id}-response", usage: total, thread_token_usage: total } }
     end
     spawn = item.call("function_call", namespace: "multi_agent_v1", name: "spawn_agent", call_id: "spawn", arguments: "{}")

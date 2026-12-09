@@ -77,7 +77,7 @@ class CodexAgent::Rollout
     rollouts
   end
 
-  attr_reader :steps, :spawn, :model, :metadata
+  attr_reader :steps, :spawn, :model, :metadata, :context_models, :step_usage
 
   def initialize(records, id:, model:, prices:, instruction: nil, fallback_usage: nil, billed_call_cost_usd: nil)
     @metadata = self.class.metadata(records)
@@ -86,9 +86,11 @@ class CodexAgent::Rollout
     @prices = prices
     @billed_call_cost_usd = billed_call_cost_usd
     @steps = []
+    @step_usage = {}.compare_by_identity
     @calls = {}
     @spawns = {}
     @responses = {}
+    @context_models = Set.new
     @fallback_usage = fallback_usage
     boundary = @metadata["subagent_history_start_ordinal"] if @spawn
     records = records.select { it["ordinal"] && it["ordinal"] >= boundary } if boundary
@@ -102,6 +104,7 @@ class CodexAgent::Rollout
       case record["type"]
       when "turn_context"
         @model = payload["model"] || @model
+        @context_models << @model if @model
       when "response_item"
         response_item(payload, record["timestamp"])
       when "token_usage_record"
@@ -217,6 +220,7 @@ class CodexAgent::Rollout
     step[:llm_call_count] = 1
     step[:extra] = { response_id: id } if id
     if usage
+      @step_usage[step] = usage
       estimated_cost_usd = price(@model, usage)
       step[:metrics] = { prompt_tokens: usage["input_tokens"], completion_tokens: usage["output_tokens"],
                          cached_tokens: usage["cached_input_tokens"], cost_usd: @billed_call_cost_usd || estimated_cost_usd }.compact

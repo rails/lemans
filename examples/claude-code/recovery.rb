@@ -47,11 +47,9 @@ class ClaudeCodeAgent::Recovery
   end
 
   def token_baseline
-    extra = trajectory.final_metrics.fetch(:extra)
-    counts = usage.to_h.slice(:input_tokens, :output_tokens, :cached_tokens).merge(
-      cache_write_tokens: extra["total_cache_creation_input_tokens"], reasoning_tokens: extra[:total_reasoning_tokens]
-    ).compact
-    { "prior_usage" => counts.transform_keys(&:to_s), "checkpoint_models" => @checkpoint.fetch("modelUsage", {}) }
+    counts = trajectory.result_usage.except(:steps, :estimated_cost_usd, :billed_cost_usd).compact
+    { "prior_usage" => counts.transform_keys(&:to_s), "checkpoint_models" => @checkpoint.fetch("modelUsage", {}),
+      "prior_model_usage" => trajectory.model_usage.transform_values { it.transform_keys(&:to_s) } }
   end
 
   def cost_baseline(report)

@@ -1,7 +1,11 @@
 # frozen_string_literal: true
 
 class CodexAgent::Trajectory
+  TOKEN_DETAILS = { "cache_write_input_tokens" => :cache_write_input_tokens, "reasoning_output_tokens" => :reasoning_output_tokens,
+                    "total_tokens" => :native_total_tokens }.freeze
+
   attr_accessor :session_id
+  attr_reader :model_usage
 
   def initialize(result)
     @result = result
@@ -12,7 +16,8 @@ class CodexAgent::Trajectory
     @children = records.keys.reject { it == @root_id }.group_by do |id|
       CodexAgent::Rollout.spawn(CodexAgent::Rollout.metadata(records.fetch(id)))&.dig("parent_thread_id")
     end
-    @document, = build(@root_id)
+    @model_usage = {}
+    @document, _, @totals = build(@root_id)
   end
 
   def to_atif
@@ -32,7 +37,59 @@ class CodexAgent::Trajectory
                               estimated_cost_usd: metrics.dig(:extra, :estimated_cost_usd), billed_cost_usd: @result["billed_cost_usd"])
   end
 
+  def result_usage = usage.as_json.merge(@totals.slice(*TOKEN_DETAILS.values))
+
   private
+
+  def token_details(tokens) = tokens.to_h.slice(*TOKEN_DETAILS.keys).transform_keys(TOKEN_DETAILS)
+
+  def sum_counters(rows)
+    rows.flat_map(&:keys).uniq.to_h do |field|
+      counts = rows.map { it[field] }
+      [ field, (counts.sum if counts.all?) ]
+    end
+  end
+
+  def record_thread_usage(rollout, tokens, local)
+    responses = rollout.steps.select { it[:source] == "agent" && it[:llm_call_count] != 0 }
+    rows = responses.group_by { it[:model_name] }.transform_values do |steps|
+      receipts = steps.map do |step|
+        counts = rollout.step_usage[step].to_h
+        { input_tokens: counts["input_tokens"], output_tokens: counts["output_tokens"], cached_tokens: counts["cached_input_tokens"],
+          steps: step[:llm_call_count], estimated_cost_usd: step.dig(:metrics, :extra, :estimated_cost_usd),
+          billed_cost_usd: local[:billed_cost_usd] }.merge(token_details(counts))
+      end
+      sum_counters(receipts)
+    end
+    recorded = sum_counters(rows.values)
+    details = recorded.slice(*TOKEN_DETAILS.values)
+    unless %i[input_tokens output_tokens].all? { |key| local[key] && recorded[key] == local[key] }
+      details.transform_values! { nil }
+    end
+    details.merge!(token_details(tokens))
+    thread_totals = local.merge(details)
+    if rows.empty? && tokens && rollout.context_models.size <= 1
+      rows[rollout.model] = thread_totals.dup
+    elsif rollout.context_models.any? { |model| !rows.key?(model) }
+      rows[nil] ||= {}
+    end
+    if rows.one?
+      rows.values.first.merge!(thread_totals.compact)
+    else
+      thread_totals.compact.each do |field, total|
+        missing, known = rows.values.partition { it[field].nil? }
+        remainder = total - known.sum { it.fetch(field) }
+        next if remainder.zero? || (total.is_a?(Float) && remainder.abs <= total.abs * 1e-12)
+        if missing.one? && remainder.positive?
+          missing.first[field] = remainder
+        elsif missing.empty? || remainder.negative?
+          rows.each_value { it[field] = nil }
+        end
+      end
+    end
+    @model_usage.merge!(rows.except(nil)) { |_, previous, current| sum_counters([ previous, current ]) }
+    details
+  end
 
   def build(id)
     root = id == @root_id
@@ -43,20 +100,17 @@ class CodexAgent::Trajectory
     tokens = rollout.totals
     totals = {
       total_prompt_tokens: tokens&.fetch("input_tokens", nil), total_completion_tokens: tokens&.fetch("output_tokens", nil),
-      total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), estimated_cost_usd: rollout.cost(tokens),
-      total_reasoning_tokens: tokens&.fetch("reasoning_output_tokens", nil),
-      total_cache_write_tokens: tokens&.fetch("cache_write_input_tokens", nil)
+      total_cached_tokens: tokens&.fetch("cached_input_tokens", nil), estimated_cost_usd: rollout.cost(tokens)
     }
 
     calls = rollout.response_ids
+    local = { input_tokens: totals[:total_prompt_tokens], output_tokens: totals[:total_completion_tokens], cached_tokens: totals[:total_cached_tokens],
+              steps: calls&.size, estimated_cost_usd: totals[:estimated_cost_usd], billed_cost_usd: billed_call_cost_usd }
+    totals.merge!(record_thread_usage(rollout, tokens, local))
     targets = {}
     children = @children.fetch(id, []).map do |child_id|
-      child, child_calls = build(child_id)
-      child_metrics = child.fetch(:final_metrics)
-      totals.each_key do |key|
-        count = child_metrics[key] || child_metrics[:extra][key]
-        totals[key] = totals[key] && count && totals[key] + count
-      end
+      child, child_calls, child_totals = build(child_id)
+      totals = sum_counters([ totals, child_totals ])
       calls = calls && child_calls && (calls | child_calls)
       targets[child_id] = child_id
       path = child.dig(:agent, :extra, "agent_path")
@@ -68,7 +122,8 @@ class CodexAgent::Trajectory
       totals.transform_values! { nil }
       calls = nil
     end
-    extra = totals.slice(:total_reasoning_tokens, :total_cache_write_tokens, :estimated_cost_usd).compact
+    extra = { total_reasoning_tokens: totals[:reasoning_output_tokens], total_cache_write_tokens: totals[:cache_write_input_tokens],
+              estimated_cost_usd: totals[:estimated_cost_usd] }.compact
     extra[:model_calls] = calls.size if calls
     billed_cost_usd = root ? @result["billed_cost_usd"] : billed_call_cost_usd
     metrics = totals.slice(:total_prompt_tokens, :total_completion_tokens, :total_cached_tokens)
@@ -83,7 +138,7 @@ class CodexAgent::Trajectory
     }.compact
     document[:subagent_trajectories] = children unless children.empty?
     document[:extra] = { missing_subagents: missing } unless missing.empty?
-    [ document, calls ]
+    [ document, calls, totals ]
   end
 
   def fallback_usage

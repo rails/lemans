@@ -80,6 +80,30 @@ class AntigravityTest < Minitest::Test
     assert_equal [ 40, 4, 1 ], receipt_only.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
   end
 
+  def test_mixed_models_with_a_conversation_receipt
+    counts = { "input_tokens" => 10, "output_tokens" => 1, "cache_read_tokens" => 0 }
+    receipt = { "event" => "result", "result" => { "conversation_id" => ID, "usage" => counts.merge("input_tokens" => 20, "output_tokens" => 2) } }
+    turns = %w[gemini-pro gemini-flash].map.with_index do |model, i|
+      { "step_index" => i, "type" => "PLANNER_RESPONSE", "model" => model }
+    end
+    raw = checkpoint.merge("transcript" => turns, "streams" => [ [ receipt ] ])
+    trajectory = AntigravityAgent::Trajectory.new(raw)
+    assert_equal 20, trajectory.usage.input_tokens
+    assert_equal({ "gemini-pro" => nil, "gemini-flash" => nil }, trajectory.model_usage.transform_values { it.fetch(:input_tokens) })
+
+    turns.each_with_index { |turn, index| turn.merge!(counts, "thinking_tokens" => index) }
+    models = AntigravityAgent::Trajectory.new(raw).model_usage
+    assert_equal({ "gemini-pro" => 10, "gemini-flash" => 10 }, models.transform_values { it.fetch(:input_tokens) })
+    assert_equal 1, AntigravityAgent::Trajectory.new(raw).result_usage.fetch(:thinking_tokens)
+    assert_equal [ 0, 1 ], models.values.map { it.fetch(:thinking_tokens) }
+
+    receipt.fetch("result").fetch("usage")["input_tokens"] = 30
+    trajectory = AntigravityAgent::Trajectory.new(raw)
+    assert_equal 30, trajectory.usage.input_tokens
+    assert_nil trajectory.result_usage[:thinking_tokens]
+    assert_equal [ [ nil, 1 ], [ nil, 1 ] ], trajectory.model_usage.values.map { it.values_at(:input_tokens, :output_tokens) }
+  end
+
   def test_timeout_with_partial_stream_usage
     raw = checkpoint.merge("streams" => [ [ update(1, { "output_tokens" => 7 }) ] ],
                            "timing" => { "executor_elapsed_seconds" => @profile.timeout })
@@ -157,6 +181,7 @@ class AntigravityTest < Minitest::Test
           assert_equal 7, raw.dig("timing", "executor_elapsed_seconds")
           assert_equal [ 12, 3, 2 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
           assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
+          assert_equal raw.fetch("usage"), raw.fetch("model_usage").fetch("gemini")
           assert_nil raw.fetch("billed_cost_usd")
 
           Tempfile.create("agy-oauth") do |file|
@@ -209,7 +234,8 @@ class AntigravityTest < Minitest::Test
   def test_delegated_conversations_are_counted_once_and_restored
     child = "00000000-0000-4000-abcd-000000000001"
     grandchild = "00000000-0000-4000-abcd-000000000002"
-    turn = { "type" => "PLANNER_RESPONSE", "step_index" => 1, "input_tokens" => 10, "cache_read_tokens" => 2, "output_tokens" => 3 }
+    turn = { "type" => "PLANNER_RESPONSE", "step_index" => 1, "input_tokens" => 10, "cache_read_tokens" => 2, "output_tokens" => 3,
+             "thinking_tokens" => 1, "total_tokens" => 13 }
     delegate = lambda do |id|
       [ turn.merge("tool_calls" => [ { "name" => "invoke_subagent", "args" => {} } ]),
         { "type" => "GENERIC", "step_index" => 2, "content" => JSON.generate("conversationId" => id) } ]
@@ -230,6 +256,18 @@ class AntigravityTest < Minitest::Test
     assert_equal 0.0, atif.dig(:subagent_trajectories, 0, :final_metrics, :total_cost_usd)
     assert_equal 3, atif.dig(:final_metrics, :total_steps)
     assert_equal child, atif.dig(:steps, 0, :observation, :results, 0, :subagent_trajectory_ref, 0, :trajectory_id)
+    # Neither child transcript identifies its model yet.
+    assert_equal 12, trajectory.model_usage.fetch("gemini").fetch(:input_tokens)
+    raw.fetch("subagents").each_value { |conversation| conversation.fetch("transcript").first["model"] = "child-model" }
+    raw.fetch("transcript").first["model"] = "gemini"
+    raw.fetch("timing")["executor_elapsed_seconds"] = @profile.timeout
+    saved = JSON.parse(@agent.run(@task, TestEnvironment.new, history: JSON.generate(raw)).raw_result)
+    assert_equal [ 36, 9, 6, 3 ], saved.fetch("usage").fetch_values("input_tokens", "output_tokens", "cached_tokens", "steps")
+    assert_equal [ 24, 6, 4, 2 ], saved.fetch("model_usage").fetch("child-model").fetch_values("input_tokens", "output_tokens", "cached_tokens", "steps")
+    assert_equal 12, saved.dig("model_usage", "gemini", "input_tokens")
+    details = %w[uncached_input_tokens thinking_tokens native_total_tokens]
+    assert_equal [ 30, 3, 39 ], saved.fetch("usage").fetch_values(*details)
+    assert_equal [ 20, 2, 26 ], saved.fetch("model_usage").fetch("child-model").fetch_values(*details)
     env = TestEnvironment.new
     AntigravityAgent::Session.new(env).prepare(nil, {}, prior: AntigravityAgent::Session.recover(JSON.generate(raw)))
     [ ID, child, grandchild ].each { |id| assert_includes env.uploads.map(&:last), "#{AntigravityAgent::Session::CONFIG}/conversations/#{id}.db" }

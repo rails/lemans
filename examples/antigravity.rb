@@ -143,7 +143,8 @@ class AntigravityAgent < Lemans::Agent
     end
     outcome = Lemans::Result::Outcome.new(error ? error_status : status, error)
     raw.merge!("outcome" => outcome.status.to_s, "error" => error,
-               "estimated_cost_usd" => usage.estimated_cost_usd, "billed_cost_usd" => usage.billed_cost_usd)
+               "estimated_cost_usd" => usage.estimated_cost_usd, "billed_cost_usd" => usage.billed_cost_usd,
+               "usage" => trajectory.result_usage, "model_usage" => trajectory.model_usage)
     Response.new(outcome:, usage:, trajectory: (trajectory unless trajectory.steps.empty?), raw_result: raw, error:)
   end
 
