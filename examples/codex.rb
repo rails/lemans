@@ -50,7 +50,7 @@ class CodexAgent < Lemans::Agent
       return response_for(prior.except("session_id", "outcome", "error", "status", "exit_code", "usage"), status: :agent_timeout)
     end
 
-    with_home(task, environment) do
+    with_home(environment) do
       Rollout.restore(environment, prior) if prior
 
       finished = environment.exec(command_for(task, prior&.fetch("thread_id")), timeout: remaining, env: { "CODEX_HOME" => STATE })
@@ -90,19 +90,10 @@ class CodexAgent < Lemans::Agent
 
   private
 
-  def with_home(task, environment)
+  def with_home(environment)
     environment.exec!("mkdir -m 700 #{STATE}")
     begin
-      environment.exec!(<<~SH, env: { "CODEX_HOME" => STATE })
-        set -e
-        #{PATH}
-        mkdir #{STATE}/sessions
-        cat > #{STATE}/config.toml <<'TOML'
-        #{settings.chomp}
-        TOML
-        cd #{Shellwords.escape(task.environment.workdir)}
-        codex sandbox --permission-profile task -- sh -c 'test -w . && ! test -r #{STATE}/config.toml'
-      SH
+      environment.exec!("mkdir #{STATE}/sessions")
       Tempfile.create("lemans-codex-auth") do |file|
         file.write(JSON.generate(@auth))
         file.flush
@@ -116,7 +107,8 @@ class CodexAgent < Lemans::Agent
 
   def command_for(task, id)
     name, effort = model.split("#", 2)
-    argv = %w[codex exec --strict-config --json --skip-git-repo-check] + [ "--model", name ]
+    argv = [ "codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check",
+             "-c", 'cli_auth_credentials_store="file"', "--model", name ]
     argv += [ "-c", "model_reasoning_effort=#{JSON.generate(effort)}" ] if effort
     if id
       argv += [ "resume", "--", id, "Continue the interrupted task in the new sandbox. The saved workspace patch has been applied. " \
@@ -125,25 +117,6 @@ class CodexAgent < Lemans::Agent
       argv += [ "--", task.instruction ]
     end
     "#{PATH}; cd #{Shellwords.escape(task.environment.workdir)} && exec #{argv.shelljoin} </dev/null 2>#{STATE}/stderr"
-  end
-
-  def settings
-    policy = profile.environment.network
-    hosts = policy.public? ? [ "*" ] : Array(policy.hosts)
-    <<~TOML
-      cli_auth_credentials_store = "file"
-      approval_policy = "never"
-      default_permissions = "task"
-      [permissions.task]
-      extends = ":workspace"
-      [permissions.task.filesystem]
-      "#{STATE}" = "deny"
-      [permissions.task.network]
-      enabled = true
-      allow_local_binding = true
-      [permissions.task.network.domains]
-      #{hosts.map { |host| "#{JSON.generate(host)} = \"allow\"" }.join("\n")}
-    TOML
   end
 
   def response_ids(records)

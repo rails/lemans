@@ -165,10 +165,12 @@ class CodexAgentTest < Minitest::Test
       assert_equal config.agent.timeout, timeout
       assert_equal({ "CODEX_HOME" => CodexAgent::STATE }, env)
       assert_equal({ "OPENAI_API_KEY" => "example-key" }, JSON.parse(environment.files.fetch("#{CodexAgent::STATE}/auth.json")))
-      config_command = environment.commands.find { it.include?("config.toml") }
-      assert_includes config_command, %("#{CodexAgent::STATE}" = "deny")
+      argv = Shellwords.split(command)
+      assert_includes argv, "--dangerously-bypass-approvals-and-sandbox"
+      assert_includes argv, 'cli_auth_credentials_store="file"'
+      assert_empty environment.commands.grep(/codex sandbox/)
       assert_includes command, "cd #{task.environment.workdir}"
-      assert_includes Shellwords.split(command), task.instruction
+      assert_includes argv, task.instruction
       write_rollouts(environment, task.instruction)
       root = environment.files.keys.find { it.end_with?("-thread.jsonl") }
       environment.files[root] += "\n" + JSON.generate(type: "event_msg", payload: { type: "task_complete", duration_ms: 1750 })
@@ -290,7 +292,9 @@ class CodexAgentTest < Minitest::Test
     sandbox = TestCodexEnvironment.new
     sandbox.turn = lambda do |command, remaining, env|
       assert_equal 50, remaining
-      assert_includes Shellwords.split(command), root
+      argv = Shellwords.split(command)
+      assert_includes argv, "--dangerously-bypass-approvals-and-sandbox"
+      assert_includes argv, root
       assert_includes command, "resume --"
       assert_equal JSON.parse(JSON.generate(prior[:rollouts])), CodexAgent::Rollout.collect(sandbox, root)
       path = File.join(env.fetch("CODEX_HOME"), "sessions/2026/01/02/rollout-2026-01-02T03-04-05-#{root}.jsonl")

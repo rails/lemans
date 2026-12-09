@@ -362,7 +362,7 @@ class TrialTest < Minitest::Test
     agent = Lemans::Agents::Nop.new(profile: load_config.agent)
     agent.define_singleton_method(:run) do |_task, _environment, **|
       Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:environment_error), usage: Lemans::Result::Usage.zero,
-                                  error: "terminal sandbox unavailable", trajectory:, raw_result: '{"status":"error"}',
+                                  error: "executor disconnected", trajectory:, raw_result: '{"status":"error"}',
                                   artifacts: { "session.jsonl" => "{}\n" })
     end
 
@@ -370,7 +370,7 @@ class TrialTest < Minitest::Test
     result = run_trial(load_task, agent:, environment: sandbox, store:)
 
     assert_equal :environment_error, result.status
-    assert_equal "terminal sandbox unavailable", result.detail
+    assert_equal "executor disconnected", result.detail
     assert_equal result.id, trajectory.session_id
     assert_includes store.files.keys, "trajectory.json"
     assert_includes store.files.keys, "agent.patch"

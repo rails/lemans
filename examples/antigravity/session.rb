@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 class AntigravityAgent::Session
-  STATE = AntigravityAgent::STATE
-  SYSTEM_ENV = AntigravityAgent::SYSTEM_ENV
+  STATE = "/run/lemans-antigravity"
   HOME_DIR = "#{STATE}/home"
   CONFIG = "#{HOME_DIR}/.gemini/antigravity-cli"
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i
@@ -60,8 +59,9 @@ class AntigravityAgent::Session
   end
 
   def prepare(auth_file, settings, prior:)
-    @environment.exec!("mkdir -m 700 #{HOME_DIR} && mkdir -p #{CONFIG}/conversations && install -m 600 /dev/null #{STATE}/stderr", env: SYSTEM_ENV)
+    @environment.exec!("mkdir -p #{STATE} && mkdir -m 700 #{HOME_DIR}")
     @created = true
+    @environment.exec!("mkdir -p #{CONFIG}/conversations")
     write_file("#{CONFIG}/settings.json", JSON.generate(settings))
     @environment.upload(auth_file, "#{CONFIG}/antigravity-oauth-token") if auth_file
     if prior
@@ -72,11 +72,10 @@ class AntigravityAgent::Session
         conversation.fetch("brain_files", {}).each { |path, data| write_file("#{CONFIG}/brain/#{id}/#{path}", Base64.strict_decode64(data)) }
       end
     end
-    @environment.exec!("chown -Rh 65534:65534 #{HOME_DIR}", env: SYSTEM_ENV)
   end
 
   def collect(id, prior:)
-    databases = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'", env: SYSTEM_ENV).output.lines(chomp: true)
+    databases = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'").output.lines(chomp: true)
     id = File.basename(databases.first, ".db") if id.to_s.empty? && databases.one?
     return { "conversation_id" => id, "transcript" => [] } unless id.is_a?(String) && UUID.match?(id)
 
@@ -87,7 +86,7 @@ class AntigravityAgent::Session
   end
 
   def close
-    @environment.exec!("rm -rf -- #{HOME_DIR} #{STATE}/stderr", env: SYSTEM_ENV) if @created
+    @environment.exec!("rm -rf -- #{HOME_DIR}") if @created
   end
 
   private
@@ -97,10 +96,10 @@ class AntigravityAgent::Session
     db = "#{CONFIG}/conversations/#{id}.db"
     if databases.include?("#{id}.db")
       raw["database"] = Base64.strict_encode64(download(db))
-      raw["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{db}-wal", env: SYSTEM_ENV).success?
+      raw["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{db}-wal").success?
     end
     brain = "#{CONFIG}/brain/#{id}"
-    files = @environment.exec!("if test -d #{brain}; then find #{brain} -type f -printf '%P\\0'; fi", env: SYSTEM_ENV).output.split("\0")
+    files = @environment.exec!("if test -d #{brain}; then find #{brain} -type f -printf '%P\\0'; fi").output.split("\0")
     transcript = ".system_generated/logs/transcript_full.jsonl"
     if files.include?(transcript)
       raw["transcript"] = (raw.fetch("transcript") + self.class.records(download("#{brain}/#{transcript}"))).uniq

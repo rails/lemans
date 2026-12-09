@@ -155,6 +155,7 @@ class ClaudeCodeTest < Minitest::Test
     assert_includes args.fetch(args.index("-p") + 1), "Continue the interrupted task"
     refute_includes args, @task.instruction
     [ @environment.args, args ].each do |argv|
+      assert_includes argv, "--dangerously-skip-permissions"
       assert_equal "1", argv.fetch(argv.index("--max-turns") + 1)
       refute_includes argv, "--max-budget-usd"
     end
@@ -261,12 +262,9 @@ class ClaudeCodeTest < Minitest::Test
     @environment.sessions["-app/another-session.jsonl"] = "{}"
     response = @agent.run(@task, @environment)
     args = @environment.args
-    settings = JSON.parse(args.fetch(args.index("--settings") + 1))
 
-    assert_equal "", args.fetch(args.index("--setting-sources") + 1)
-    assert_equal [ true, true, false ], settings.fetch("sandbox").values_at("enabled", "failIfUnavailable", "allowUnsandboxedCommands")
-    assert settings.dig("permissions", "blockWritesOutsideWorkingDirectories")
-    assert_includes settings.dig("permissions", "deny"), "Edit(//run/lemans-claude/**)"
+    refute_includes args, "--settings"
+    assert_equal "1", @environment.launch_env.fetch("IS_SANDBOX")
     assert_equal "disposable-claude-test-key", @environment.launch_env["ANTHROPIC_API_KEY"]
     refute_includes args, "disposable-claude-test-key"
     refute_includes args, "--no-session-persistence"
@@ -318,7 +316,7 @@ class ClaudeCodeTest < Minitest::Test
 
   def test_incomplete_session
     @environment.report = nil
-    @environment.diagnostic = "sandbox unavailable"
+    @environment.diagnostic = "connection reset"
     @environment.status = 1
     response = @agent.run(@task, @environment)
     assert_includes response.error, @environment.diagnostic

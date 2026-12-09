@@ -2,7 +2,6 @@
 
 require "test_helper"
 require_relative "../../examples/antigravity"
-require_relative "../../examples/unikraft"
 
 class AntigravityTest < Minitest::Test
   include BenchFixture
@@ -139,7 +138,7 @@ class AntigravityTest < Minitest::Test
     prior = checkpoint.merge("transcript" => [ first ])
     second = { "step_index" => 3, "type" => "PLANNER_RESPONSE", "content" => "finished" }
     events = [
-      { "event" => "init", "conversation_id" => ID, "init" => { "permission_mode" => "proceed-in-sandbox" } },
+      { "event" => "init", "conversation_id" => ID, "init" => { "permission_mode" => "always-proceed" } },
       update(3, { "input_tokens" => 7, "cache_read_tokens" => 0, "output_tokens" => 2 }),
       { "event" => "result", "result" => { "conversation_id" => ID, "status" => "SUCCESS" } }
     ]
@@ -148,13 +147,12 @@ class AntigravityTest < Minitest::Test
     session = AntigravityAgent::Session
     transcript = "#{session::CONFIG}/brain/#{ID}/.system_generated/logs/transcript_full.jsonl"
     files = { transcript => JSON.generate(second), "#{session::CONFIG}/conversations/#{ID}.db" => "SQLite format 3\0" }
-    env = UnikraftEnvironment.new(image: nil, resources: nil, network: nil)
+    env = TestEnvironment.new
     executor = lambda do |command, timeout: nil, **|
       code = 0
       output = case command
-      when /realpath -e/ then "/app"
       when /agy --version/ then "1.5.25"
-      when %r{exec /usr/bin/unshare}
+      when / exec agy /
         launch = [ command, timeout ]
         code = exit_code
         events.map { JSON.generate(it) }.join("\n")
@@ -176,8 +174,17 @@ class AntigravityTest < Minitest::Test
           assert_nil response.error
           assert_equal :completed, response.outcome.status
           assert_includes launch.first, "--conversation #{ID}"
+          args = Shellwords.split(launch.first)
+          assert_includes args, "--dangerously-skip-permissions"
+          refute_includes args, "--sandbox"
+          refute_includes args, "--disable-slash-commands"
+          assert_equal [ "cd", @task.environment.workdir, "&&", "HOME=#{session::HOME_DIR}", "exec", "agy" ], args[args.index("cd"), 6]
+          settings = JSON.parse(files.fetch("#{session::CONFIG}/settings.json"))
+          assert_equal({ "allowNonWorkspaceAccess" => true, "modelProvider" => "gemini" }, settings)
           assert_equal 85, launch.last
           raw = JSON.parse(response.raw_result)
+          assert_equal "1.5.25", raw.fetch("version")
+          assert_equal prior.fetch("database"), raw.fetch("database")
           assert_equal 7, raw.dig("timing", "executor_elapsed_seconds")
           assert_equal [ 12, 3, 2 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
           assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
@@ -189,6 +196,7 @@ class AntigravityTest < Minitest::Test
             subscription.install(@task, env)
             run = subscription.stub(:model_price, { "input" => 1, "output" => 2 }) { subscription.run(@task, env) }
             assert_equal :completed, run.outcome.status
+            assert_includes Shellwords.split(launch.first), "--dangerously-skip-permissions"
             evidence = JSON.parse(run.raw_result)
             assert_equal [ 0.0, 0.000011 ], evidence.fetch_values("billed_cost_usd", "estimated_cost_usd")
             assert_equal run.usage, AntigravityAgent::Trajectory.new(evidence).usage
@@ -210,22 +218,6 @@ class AntigravityTest < Minitest::Test
           wrong = @agent.run(@task, env, history: JSON.generate(prior))
           assert_includes wrong.error, "different conversation"
           assert_equal ID, JSON.parse(wrong.raw_result)["conversation_id"]
-          events.first.fetch("init")["permission_mode"] = "request-review"
-          unsafe = @agent.run(@task, env, history: JSON.generate(prior))
-          assert_equal "antigravity: terminal sandbox unavailable", unsafe.error
-          assert_equal :environment_error, unsafe.outcome.status
-          evidence = JSON.parse(unsafe.raw_result)
-          refute evidence.key?("database")
-          assert_equal unsafe.usage, AntigravityAgent::Trajectory.new(evidence).usage
-
-          assert_includes launch.first, "--sandbox"
-          refute_includes launch.first, "--dangerously-skip-permissions"
-          settings = JSON.parse(files.fetch("#{session::CONFIG}/settings.json"))
-          assert_equal "proceed-in-sandbox", settings.fetch("toolPermission")
-          assert_equal %w[read_file(/app/) write_file(/app/) read_file(/opt/) read_url(*)], settings.dig("permissions", "allow")
-          assert_includes launch.first, "cd /app &&"
-          refute_includes launch.first, "--disable-slash-commands"
-          assert_includes settings.dig("permissions", "deny"), "write_file(#{AntigravityAgent::STATE}/)"
         end
       end
     end

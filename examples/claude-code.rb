@@ -10,7 +10,6 @@
 # Credentials: export CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`, uses a
 # Claude subscription) or ANTHROPIC_API_KEY.
 #
-# The task image supplies bubblewrap and socat for Claude's native sandbox.
 # The sandbox image needs bash and curl: the installer pulls the native binary
 # while the setup network is open. To skip that per trial (recommended), bake it into the image:
 #
@@ -175,24 +174,10 @@ class ClaudeCodeAgent < Lemans::Agent
     nil
   end
 
-  def session_settings
-    policy = profile.environment.network
-    {
-      permissions: { blockWritesOutsideWorkingDirectories: true, allow: %w[Bash Read Edit Write NotebookEdit],
-                     deny: %W[Edit(/#{STATE_DIR}/**) Read(//proc/**) Read(//dev/**)] },
-      sandbox: {
-        enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
-        filesystem: { denyWrite: [ STATE_DIR, "/etc/claude-code" ] },
-        network: { allowedDomains: policy.public? ? [ "*" ] : policy.domains, allowLocalBinding: true }
-      }
-    }
-  end
-
   def command_for(task, id, resume:)
     prompt = resume ? "Continue the interrupted task in the new sandbox. The saved workspace patch has been applied. " \
                       "Check what is present and recreate any missing local state you need." : task.instruction
-    argv = [ "claude", "-p", prompt, resume ? "--resume" : "--session-id", id, "--output-format", "json", "--dangerously-skip-permissions",
-             "--setting-sources", "", "--settings", JSON.generate(session_settings) ]
+    argv = [ "claude", "-p", prompt, resume ? "--resume" : "--session-id", id, "--output-format", "json", "--dangerously-skip-permissions" ]
     name, effort = model.to_s.split("#", 2)
     argv += [ "--model", name ] unless name.to_s.empty?
     argv += [ "--effort", effort ] if effort
