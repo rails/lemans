@@ -60,20 +60,21 @@ module Lemans
     def run
       restart! if restart_from
 
+      reverify = restart_mode == :reverify
       agent_environment = environment unless verification_only?
-      pending_patches = phase(:environment_setup) do
+      saved_patches = phase(:environment_setup) do
         patches = restart_from ? settled_patches : []
-        partial_patch = restart_artifact("agent.patch") if restart_mode
-        if restart_mode == :reverify
-          patches << partial_patch
-          store.save_artifact(result, partial_patch, path: restart_path("agent.patch"))
+        restart_patch = restart_artifact("agent.patch") if restart_mode
+        if reverify
+          patches << restart_patch
+          store.save_artifact(result, restart_patch, path: restart_path("agent.patch"))
         end
 
         if agent_environment
           prepare_environment!(agent_environment)
           @patch = Patch.new(task, agent_environment)
           patch.seal!
-          patch.replay!(patches, (partial_patch if restart_mode == :recover)) if restart_from
+          patch.replay!(patches, (restart_patch if restart_mode == :recover)) if restart_from
           agent.install(task, agent_environment)
           agent_environment.switch_network_policy!(config.agent.environment.network)
         end
@@ -82,14 +83,16 @@ module Lemans
 
       adopt_phases! if restart_from
 
-      pending = restart_mode
-      each_step(from: restart_from ? restart_step : 1) do |step_task|
-        mode, pending = pending, nil
-
-        unless mode == :reverify
-          history = restart_artifact("agent.result.json") if mode == :recover
+      pending_patches = reverify ? [] : saved_patches
+      first_step = restart_from && !reverify ? restart_step : 1
+      each_step(from: first_step) do |step_task|
+        if reverify && (saved_patch = saved_patches.shift)
+          pending_patches << saved_patch
+        else
+          recovering = restart_mode == :recover && (current_step_index || 1) == restart_step
+          history = restart_artifact("agent.result.json") if recovering
           response =
-            phase(:agent, started_at: (@recovered_since if mode == :recover)) do
+            phase(:agent, started_at: (@recovered_since if recovering)) do
               agent.run(step_task, agent_environment, history:)
             rescue InfrastructureError, ::Miniswen::InfrastructureError => e
               # Mark the failure here, where the agent phase is still known
@@ -135,15 +138,13 @@ module Lemans
 
         if result.scored? && step_task.verifiable?
           phase(:verifier) do
-            replay_verifier_gates!(pending_patches) if restart_mode == :reverify && !@verifier_environment
-            verification = verify_submission!(step_task, pending_patches) do |evidence, path|
-              store&.save_artifact(result, evidence, path: with_step_index(path))
-            end
-            store&.save_artifact(result, verification.logs, path: with_step_index("verifier.log"))
+            verification = verify_submission!(step_task, pending_patches)
 
             if step_task.final_step?
               result.graded!(verification.reward, credit: verification.credit, features: verification.features)
             elsif verification.reward.zero?
+              raise VerifierError, "gate scored zero" if replaying_gate?
+
               result.graded!(0.0)
               throw :halt
             end
@@ -153,7 +154,8 @@ module Lemans
 
       result
     rescue VerifierError => e
-      result.failed!(:verifier_error, e.message)
+      detail = replaying_gate? ? "could not rebuild verifier state at step #{current_step_index}: #{e.message}" : e.message
+      result.failed!(:verifier_error, detail)
     rescue ::Miniswen::AccountingError => e
       result.failed!(:accounting_error, e.message)
     rescue InfrastructureError, ::Miniswen::InfrastructureError => e
@@ -181,22 +183,7 @@ module Lemans
       Setup.new(task, files: task.setup.files, commands: task.setup.commands, seed: task.seed?).execute!(sandbox)
     end
 
-    def replay_verifier_gates!(patches)
-      last_gate = 0
-      (1...restart_step).each do |step|
-        step_task = task.for_step(step)
-        next unless step_task.verifiable?
-
-        verification = verify_submission!(step_task, patches.shift(step - last_gate))
-        if verification.reward.zero?
-          store.save_artifact(result, verification.logs, path: "replay/step-#{step}/verifier.log")
-          raise VerifierError, "gate scored zero"
-        end
-        last_gate = step
-      rescue VerifierError => e
-        raise VerifierError, "could not rebuild verifier state at step #{step}: #{e.message}"
-      end
-    end
+    def replaying_gate? = restart_mode == :reverify && current_step_index && current_step_index < restart_step
 
     def build_verifier_environment
       options = {
@@ -207,7 +194,7 @@ module Lemans
       @backend ? Environments.build(@backend, **options) : environment.class.new(**options)
     end
 
-    def verify_submission!(step_task, pending_patches, &evidence_collector)
+    def verify_submission!(step_task, pending_patches)
       if @verifier_environment
         @submitted_patch.restore!
         @verifier_environment.exec!("rm -rf -- #{Shellwords.escape(task.verifier.logs_dir)}")
@@ -229,7 +216,12 @@ module Lemans
       else
         @submitted_patch.savepoint!
       end
-      Verifier.new(step_task, @verifier_environment, @submitted_patch).verify!(&evidence_collector)
+      verification = Verifier.new(step_task, @verifier_environment, @submitted_patch).verify! do |evidence, path|
+        replace = replaying_gate? && !%w[agent.patch agent.result.json trajectory.json].include?(path)
+        store&.save_artifact(result, evidence, path: with_step_index(path), force: replace)
+      end
+      store&.save_artifact(result, verification.logs, path: with_step_index("verifier.log"))
+      verification
     rescue InfrastructureError => e
       raise VerifierError, e.message
     end
@@ -280,6 +272,7 @@ module Lemans
       carried = restart_mode == :reverify ? %w[trajectory.json agent.result.json].map { restart_path(it) } : []
 
       store.artifacts(restart_from).each do |path|
+        next if restart_mode == :reverify && path.match?(/\A(?:verifier\.\d+\.log|checks\.\d+\.(?:json|txt)|reward\.\d+\.txt)\z/)
         next unless path[%r{\.(\d+)(?:\.[^./]+)?\z}, 1].to_i.between?(1, restart_step - 1) || carried.include?(path)
 
         store.save_artifact(result, store.read_artifact(restart_from, path), path:)
@@ -309,7 +302,7 @@ module Lemans
 
       case restart_mode
       when :reverify
-        result.adopt_phases!(restart_from, names + [ agent_phase ], now:)
+        result.adopt_phases!(restart_from, names.grep(/\Aagent\./) + [ agent_phase ], now:)
       when :recover
         result.adopt_phases!(restart_from, names, through: agent_phase, now:)
         partial = restart_from.phases.find { it.name == agent_phase }
@@ -345,10 +338,11 @@ module Lemans
     end
 
     def phase(name, started_at: nil)
-      result.phase_started(with_step_index(name).to_sym, started_at)
+      name = with_step_index(name).to_sym
+      result.phase_started(name, started_at)
       yield
     ensure
-      result.phase_finished(with_step_index(name).to_sym)
+      result.phase_finished(name)
     end
   end
 end

@@ -301,10 +301,11 @@ class ResultTest < Minitest::Test
     assert_equal now - 10, recovered.phases.last.finished_at
 
     # A reverification carries the graded step along with its agent phase.
-    reverified = restarted(source, step: 2, mode: :reverify, names: %i[agent.1 verifier.1 agent.2], now:)
+    reverified = restarted(source, step: 2, mode: :reverify, names: %i[agent.1 agent.2], now:)
 
     assert_equal 2, reverified.steps.size
-    assert_equal %i[environment_setup agent.1 verifier.1 agent.2], reverified.phases.map(&:name)
+    assert_equal %i[environment_setup agent.1 agent.2], reverified.phases.map(&:name)
+    assert_in_delta 0.2, reverified.usage.estimated_cost_usd
     assert_equal now, reverified.phases.last.finished_at
 
     # A single-step run graded before keeps its agent outcome and usage.
