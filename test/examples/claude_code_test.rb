@@ -21,6 +21,7 @@ class ClaudeCodeTest < Minitest::Test
       when /claude -p /
         @args = Shellwords.split(command.delete_suffix("; } 2> #{ClaudeCodeAgent::STDERR_PATH}"))
         @launch_env = env
+        files[ClaudeCodeAgent::STDERR_PATH] = diagnostic.to_s
         id = args.fetch((args.index("--resume") || args.index("--session-id")) + 1)
         sessions.each do |path, text|
           remote = "#{env.fetch('CLAUDE_CONFIG_DIR')}/projects/#{path.gsub('SESSION', id)}"
@@ -318,7 +319,9 @@ class ClaudeCodeTest < Minitest::Test
     @environment.report = nil
     @environment.diagnostic = "connection reset"
     @environment.status = 1
-    response = @agent.run(@task, @environment)
+    log = nil
+    response = @agent.run(@task, @environment) { |io| log = io.read }
+    assert_equal "connection reset", log
     assert_includes response.error, @environment.diagnostic
     assert_equal :agent_error, response.outcome.status
     assert_equal 1, JSON.parse(response.raw_result).fetch("session_files").size

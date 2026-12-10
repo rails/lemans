@@ -48,6 +48,7 @@ class TestEnvironment < Lemans::Environment
     case command
     when /\Afind (\S+) -type f -print0\z/ then find(Regexp.last_match(1))
     when /\Acat (\S+)\z/ then read(Regexp.last_match(1))
+    when /\Aif test -f (\S+); then cat \1; fi\z/ then result(0, files.fetch(Regexp.last_match(1), ""))
     when /\Arm -f (\S+)\z/ then removed(Regexp.last_match(1))
     when /\Atest -e (\S+)\z/ then present(Regexp.last_match(1))
     when /\Atest -d (\S+)\z/ then directory(Regexp.last_match(1))
