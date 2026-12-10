@@ -5,7 +5,6 @@ module Lemans
     class Daytona
       class Shell
         WAIT_MS = 15_000
-        MAX_OUTPUT_BYTES = 200_000
 
         def initialize(toolbox)
           @toolbox = toolbox
@@ -16,26 +15,27 @@ module Lemans
             raise ConfigError, "environment variable #{key.inspect} is not a shell identifier" unless key.to_s.match?(/\A[A-Za-z_]\w*\z/)
           end
 
-          started = now
-          budget = (timeout * 1000).ceil if timeout.positive?
-          process = @toolbox.request(:post, "processes", params: { waitMs: [ budget || WAIT_MS, WAIT_MS ].min, logs: "text" },
-            body: { kind: "exec", argv: [ "bash", "-c", command ], env: env, stdin: "closed", timeoutMs: budget }.compact).body
-          path = "processes/#{process.fetch('id')}"
-          terminal = process["state"] == "terminal"
-          result = terminal ? process : await_exit(path, budget && started + timeout)
-          output = read_output(path, terminal ? process["logs"] : nil, limit: timeout > 120 ? MAX_OUTPUT_BYTES : nil)
-          case result["reason"]
-          when "timed_out"
-            code = 124
-            output = "<command timed out after #{timeout} seconds>" if output.empty?
-          when "signaled"
-            code = result["exitCode"] || 128 + Signal.list.fetch(result.fetch("signal").delete_prefix("SIG"))
-          when "exited"
-            code = result.fetch("exitCode")
-          else
-            raise InfrastructureError, "daytona: #{path} ended with #{result['reason'].inspect}"
+          Environment::ExecResult.capture(command) do |output|
+            started = now
+            budget = (timeout * 1000).ceil if timeout.positive?
+            process = @toolbox.request(:post, "processes", params: { waitMs: [ budget || WAIT_MS, WAIT_MS ].min, logs: "text" },
+              body: { kind: "exec", argv: [ "bash", "-c", command ], env: env, stdin: "closed", timeoutMs: budget }.compact).body
+            path = "processes/#{process.fetch('id')}"
+            terminal = process["state"] == "terminal"
+            result = terminal ? process : await_exit(path, budget && started + timeout)
+            read_output(path, terminal ? process["logs"] : nil, output)
+            case result["reason"]
+            when "timed_out"
+              output.write("<command timed out after #{timeout} seconds>") if output.size.zero?
+              124
+            when "signaled"
+              result["exitCode"] || 128 + Signal.list.fetch(result.fetch("signal").delete_prefix("SIG"))
+            when "exited"
+              result.fetch("exitCode")
+            else
+              raise InfrastructureError, "daytona: #{path} ended with #{result['reason'].inspect}"
+            end
           end
-          Environment::ExecResult.new(command:, exit_code: code, output:, duration: (now - started).round(3))
         end
 
         private
@@ -55,22 +55,19 @@ module Lemans
           end
         end
 
-        def read_output(path, page, limit:)
-          output = +""
+        def read_output(path, page, output)
           cursor = nil
           loop do
             page ||= @toolbox.request(:get, "#{path}/logs", params: { cursor: }.compact).body
             page.fetch("frames").each do |frame|
-              output << frame.fetch("data") if %w[stdout stderr pty].include?(frame["channel"])
+              output.write(frame.fetch("data")) if %w[stdout stderr pty].include?(frame["channel"])
             end
-            output = output.byteslice(-limit..) if limit && output.bytesize > limit
             next_cursor = page["nextCursor"]
             break if page["eof"] || !next_cursor || next_cursor == cursor
 
             cursor = next_cursor
             page = nil
           end
-          output.scrub
         end
 
         def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
