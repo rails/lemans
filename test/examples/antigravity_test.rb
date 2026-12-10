@@ -156,6 +156,7 @@ class AntigravityTest < Minitest::Test
         launch = [ command, timeout ]
         code = exit_code
         events.map { JSON.generate(it) }.join("\n")
+      when /if test -f .*stderr/ then "\nagy diagnostic\n"
       when /find .*conversations/ then "#{ID}.db\n"
       when /find .*brain/ then ".system_generated/logs/transcript_full.jsonl\0"
       when /test -s .*db-wal/
@@ -205,7 +206,9 @@ class AntigravityTest < Minitest::Test
           receipt = events.pop
           [ 124, 137 ].each do |code|
             exit_code = code
-            interrupted = @agent.run(@task, env, history: JSON.generate(prior))
+            log = nil
+            interrupted = @agent.run(@task, env, history: JSON.generate(prior)) { |io| log = io.read }
+            assert_equal events.map { JSON.generate(it) }.join("\n") + "\nagy diagnostic\n", log
             assert_equal :agent_error, interrupted.outcome.status
             assert_includes interrupted.error, "no successful result (exit #{code})"
             assert_equal response.usage, interrupted.usage

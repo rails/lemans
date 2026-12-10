@@ -42,7 +42,7 @@ class CodexAgent < Lemans::Agent
     @version = installed.output.lines.last.to_s.strip.delete_prefix("codex-cli ")
   end
 
-  def run(task, environment, history: nil)
+  def run(task, environment, history: nil, &log_collector)
     prior = Rollout.recover(history) if history
     elapsed = (prior&.dig("timing", "executor_elapsed_seconds") || prior&.dig("timing", "host_elapsed_seconds")).to_f
     remaining = timeout.positive? ? timeout - elapsed : 0
@@ -54,6 +54,7 @@ class CodexAgent < Lemans::Agent
       Rollout.restore(environment, prior) if prior
 
       finished = environment.exec(command_for(task, prior&.fetch("thread_id")), timeout: remaining, env: { "CODEX_HOME" => STATE })
+      collect_cli_log(finished, environment, "#{STATE}/stderr", &log_collector)
       events = finished.output.each_line.filter_map do |line|
         event = JSON.parse(line)
         event if event.is_a?(Hash)
@@ -85,6 +86,8 @@ class CodexAgent < Lemans::Agent
       }.compact
       result["billed_cost_usd"] = prior ? prior["billed_cost_usd"] : 0.0 if @auth["auth_mode"] == "chatgptAuthTokens"
       response_for(result, error:)
+    ensure
+      finished&.close
     end
   end
 

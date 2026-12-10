@@ -65,7 +65,7 @@ class ClaudeCodeAgent < Lemans::Agent
                       timeout: 300)
   end
 
-  def run(task, environment, history: nil)
+  def run(task, environment, history: nil, &log_collector)
     prior = Recovery.new(history) if history
     id = prior&.id || SecureRandom.uuid
     remaining = timeout
@@ -80,6 +80,7 @@ class ClaudeCodeAgent < Lemans::Agent
     command = command_for(task, id, resume: !!prior)
     env = claude_env
     finished = environment.exec("{ #{command}; } 2> #{STDERR_PATH}", timeout: remaining, env:)
+    collect_cli_log(finished, environment, STDERR_PATH, &log_collector)
     report = parse_record(finished.output)
     report = nil unless report && report["type"] == "result"
     files = session_files(environment, id)
@@ -120,6 +121,8 @@ class ClaudeCodeAgent < Lemans::Agent
     raw["billed_cost_usd"] = usage.billed_cost_usd
     Response.new(outcome: Lemans::Result::Outcome.new(status || :agent_error, error), usage:,
                  trajectory: (trajectory unless trajectory.steps.empty?), raw_result: result_with_usage(raw, trajectory), error:)
+  ensure
+    finished&.close
   end
 
   class Response < Lemans::Agent::Response

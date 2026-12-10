@@ -24,9 +24,9 @@ module Lemans
 
       def self.recoverable? = true
 
-      def run(task, environment, history: nil)
+      def run(task, environment, history: nil, &log_collector)
         history &&= ::Miniswen::Agent::Result.from_h(JSON.parse(history))
-        run_result, status = obtain_result(task, environment, history)
+        run_result, status = obtain_result(task, environment, history, &log_collector)
 
         # A failed model call is still an answer: the trial saves the
         # trajectory as evidence before failing.

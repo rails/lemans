@@ -39,7 +39,7 @@ class AntigravityAgent < Lemans::Agent
     @version = installed.output.lines.last.to_s.strip
   end
 
-  def run(task, environment, history: nil)
+  def run(task, environment, history: nil, &log_collector)
     prior = Session.recover(history) if history
     elapsed = prior&.dig("timing", "executor_elapsed_seconds").to_f
     remaining = timeout.positive? ? timeout - elapsed : 0
@@ -51,6 +51,7 @@ class AntigravityAgent < Lemans::Agent
     session.prepare(@api_key ? nil : @auth_file, settings, prior:)
     env = { "AGY_CLI_DISABLE_AUTO_UPDATE" => "true", "GEMINI_API_KEY" => @api_key }.compact
     finished = environment.exec(command_for(task, prior&.fetch("conversation_id")), timeout: remaining, env:)
+    collect_cli_log(finished, environment, "#{Session::HOME_DIR}/stderr", &log_collector)
     events = Session.records(finished.output)
     init = events.find { it["event"] == "init" }
     report = events.reverse_each.find { it["event"] == "result" }&.fetch("result", nil)
@@ -75,6 +76,7 @@ class AntigravityAgent < Lemans::Agent
     end
     response_for(raw, error:, prior:)
   ensure
+    finished&.close
     session&.close
   end
 

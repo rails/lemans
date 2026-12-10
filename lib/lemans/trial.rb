@@ -103,7 +103,8 @@ module Lemans
           history = restart_artifact("agent.result.json") if recovering
           response =
             phase(:agent, started_at: (@recovered_since if recovering)) do
-              agent.run(step_task, agent_environment, history:)
+              save_log = ->(io) { store.save_artifact(result, io, path: with_step_index("agent.log")) } if store
+              agent.run(step_task, agent_environment, history:, &save_log)
             rescue InfrastructureError, ::Miniswen::InfrastructureError => e
               # Mark the failure here, where the agent phase is still known
               result.failed!(:agent_error, e.message)
@@ -158,7 +159,7 @@ module Lemans
             compile_patch!(@verifier_patch) if rebuild_combined_patch && step_task.final_step?
 
             verification = Verifier.new(step_task, @verifier_environment, @verifier_snapshot).verify! do |evidence, path|
-              replace = replaying_gate? && !%w[agent.patch agent.result.json trajectory.json].include?(path)
+              replace = replaying_gate? && !%w[agent.patch agent.result.json agent.log trajectory.json].include?(path)
               store&.save_artifact(result, evidence, path: with_step_index(path), force: replace)
             end
 
@@ -276,7 +277,7 @@ module Lemans
     # a step it grades again, including the original submission.
     def restart!
       result.restart!(restart_from, step: restart_step, mode: restart_mode)
-      carried = restart_mode == :reverify ? %w[trajectory.json agent.result.json].map { restart_path(it) } : []
+      carried = restart_mode == :reverify ? %w[trajectory.json agent.result.json agent.log].map { restart_path(it) } : []
       carried << "agent.patch" if verification_only? && task.multistep?
 
       store.artifacts(restart_from).each do |path|

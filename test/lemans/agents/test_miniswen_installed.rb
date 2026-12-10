@@ -75,7 +75,7 @@ class MiniswenInstalledTest < Minitest::Test
     command = shell.commands.last
 
     assert command.start_with?("rm -f /tmp/lemans-miniswen.result.json && miniswen")
-    assert_includes command, "miniswen _#{Miniswen::VERSION}_ -q --no-refresh-registry --jail"
+    assert_includes command, "miniswen _#{Miniswen::VERSION}_ --no-refresh-registry --jail"
     assert_includes command, "-m openrouter/z-ai/glm-5.2"
     assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
     assert_includes command, "--max-steps 100"
@@ -142,9 +142,12 @@ class MiniswenInstalledTest < Minitest::Test
     agent, task = build_agent
     shell = TestEnvironment.new
 
+    log = nil
     error = assert_raises(Lemans::InfrastructureError) do
-      with_openrouter_key { agent.run(task, shell) }
+      with_openrouter_key { agent.run(task, shell) { |io| log = io.read } }
     end
+
+    assert_equal "the suite ran", log
 
     assert_match(/no usable result file/, error.message)
   end

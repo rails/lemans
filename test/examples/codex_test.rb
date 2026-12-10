@@ -123,7 +123,7 @@ class CodexAgentTest < Minitest::Test
 
   def test_login_snapshot
     profile = Lemans::Config::Agent.new("codex", "m")
-    environment = TestCodexEnvironment.new
+    environment = TestCodexEnvironment.new(fails: /if test -f .*stderr/)
     Dir.mktmpdir do |dir|
       path = Pathname(dir).join("auth.json")
       credentials = { "LEMANS_CODEX_AUTH_FILE" => path.to_s }
@@ -141,7 +141,10 @@ class CodexAgentTest < Minitest::Test
         refute_includes command, "access"
         [ [ { type: "turn.failed", error: { message: "provider unavailable" } } ], 1 ]
       end
-      response = agent.run(load_task, environment)
+      log = response = nil
+      _, warning = capture_io { response = agent.run(load_task, environment) { |io| log = io.read } }
+      assert_includes warning, "could not collect stderr for agent.log"
+      assert_equal "provider unavailable", JSON.parse(log).dig("error", "message")
       assert_includes response.error, "provider unavailable"
       assert_equal :agent_error, response.outcome.status
       assert_equal 0.0, response.usage.billed_cost_usd
@@ -172,6 +175,7 @@ class CodexAgentTest < Minitest::Test
       assert_includes command, "cd #{task.environment.workdir}"
       assert_includes argv, task.instruction
       write_rollouts(environment, task.instruction)
+      environment.files["#{CodexAgent::STATE}/stderr"] = "\nCLI diagnostic\n"
       root = environment.files.keys.find { it.end_with?("-thread.jsonl") }
       environment.files[root] += "\n" + JSON.generate(type: "event_msg", payload: { type: "task_complete", duration_ms: 1750 })
       [ [ { type: "thread.started", thread_id: "thread" }, { type: "turn.completed" } ], 0 ]
@@ -179,6 +183,8 @@ class CodexAgentTest < Minitest::Test
     result = run_trial(task, agent:, environment:, store:)
 
     assert_equal :completed, result.status, result.detail
+    expected_log = [ JSON.generate(type: "thread.started", thread_id: "thread"), JSON.generate(type: "turn.completed"), "CLI diagnostic" ].join("\n") + "\n"
+    assert_equal expected_log, store.read_artifact(result, "agent.log")
     assert_equal 50, result.usage.input_tokens
     assert_equal 3, result.usage.steps
     raw = JSON.parse(store.read_artifact(result, "agent.result.json"))
