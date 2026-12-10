@@ -26,21 +26,38 @@ class MiniswenInstalledTest < Minitest::Test
   # A genuine remote payload: what the sandboxed CLI would leave behind
   # after a scripted run.
   def remote_result_json
-    stub_llm(SUBMIT)
+    stub_llm(SUBMIT, reported_cost: 0.0)
     loop_agent = Miniswen::Agent.new(model: "test", environment: FakeEnv.new)
     JSON.generate(loop_agent.run("task").to_h)
   end
 
-  def test_install_puts_the_pinned_gem_and_refreshes_the_registry_while_the_network_is_open
+  def test_install_sources
+    original = ENV.delete("LEMANS_MINISWEN_GEM")
     agent, task = build_agent
-    shell = TestEnvironment.new
+    registry = TestEnvironment.new
+    refresh = "miniswen _#{Miniswen::VERSION}_ --refresh-registry"
+    agent.install(task, registry)
 
-    agent.install(task, shell)
+    assert_empty registry.uploads
+    assert_equal [ "gem install miniswen -v #{Miniswen::VERSION} --conservative --no-document", refresh ], registry.commands
 
-    assert_equal [
-      "command -v miniswen >/dev/null 2>&1 || gem install miniswen -v #{Miniswen::VERSION} --no-document",
-      "miniswen --refresh-registry"
-    ], shell.commands
+    Dir.mktmpdir do |dir|
+      path = ENV["LEMANS_MINISWEN_GEM"] = File.join(dir, "development build.gem")
+      spec = Gem::Specification.new("miniswen", Miniswen::VERSION)
+      capture_io { Gem::Package.build(spec, true, false, path) }
+      sandbox = TestEnvironment.new
+      agent.install(task, sandbox)
+
+      remote = "/tmp/lemans-miniswen.gem"
+      assert_equal [ [ path, remote ] ], sandbox.uploads
+      assert_equal [ "trap 'rm -f #{remote}' EXIT; gem install #{remote} --no-document", refresh ], sandbox.commands
+
+      spec.version = "0.0.1"
+      capture_io { Gem::Package.build(spec, true, false, path) }
+      assert_raises(Lemans::ConfigError) { agent.install(task, sandbox) }
+    end
+  ensure
+    ENV["LEMANS_MINISWEN_GEM"] = original
   end
 
   def test_a_remote_run_is_downloaded_and_reported_through_the_shared_atif_tail
@@ -51,13 +68,14 @@ class MiniswenInstalledTest < Minitest::Test
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
-    assert_in_delta 0.01, response.usage.cost_usd
-    assert_equal :model_registry, response.usage.cost_source.name
+    assert_in_delta 0.01, response.usage.estimated_cost_usd
+    assert_equal 0.0, response.usage.as_json.fetch(:billed_cost_usd)
+    assert_equal "model_registry", JSON.parse(response.raw_result).dig("estimated_cost_source", "name")
 
     command = shell.commands.last
 
     assert command.start_with?("rm -f /tmp/lemans-miniswen.result.json && miniswen")
-    assert_includes command, "miniswen -q --no-refresh-registry --jail"
+    assert_includes command, "miniswen _#{Miniswen::VERSION}_ --no-refresh-registry --jail"
     assert_includes command, "-m openrouter/z-ai/glm-5.2"
     assert_includes command, "--results-path /tmp/lemans-miniswen.result.json"
     assert_includes command, "--max-steps 100"
@@ -72,8 +90,21 @@ class MiniswenInstalledTest < Minitest::Test
     assert ATIFSchema.valid?(trajectory), ATIFSchema.errors(trajectory).join("\n")
     assert_equal "submitted", trajectory.dig("extra", "status")
     assert_equal "miniswen-installed", trajectory.dig("agent", "name")
+    assert_equal Miniswen::VERSION, trajectory.dig("agent", "version")
     # The raw remote result rides the response, for the trial to keep.
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
+  end
+
+  def test_public_network_and_fractional_budget
+    agent, task = build_agent
+    agent.profile.environment.network = Lemans::Config::NetworkPolicy.new("public")
+    agent.profile.cost_limit = 0.25
+    shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
+    with_openrouter_key { agent.run(task, shell) }
+
+    assert_includes shell.commands.last, "--public-network"
+    refute_includes shell.commands.last, "--allow-hosts"
+    assert_includes shell.commands.last, "--max-cost 0.25"
   end
 
   def test_a_history_ships_to_the_sandbox_in_place_of_the_prompt
@@ -111,9 +142,12 @@ class MiniswenInstalledTest < Minitest::Test
     agent, task = build_agent
     shell = TestEnvironment.new
 
+    log = nil
     error = assert_raises(Lemans::InfrastructureError) do
-      with_openrouter_key { agent.run(task, shell) }
+      with_openrouter_key { agent.run(task, shell) { |io| log = io.read } }
     end
+
+    assert_equal "the suite ran", log
 
     assert_match(/no usable result file/, error.message)
   end

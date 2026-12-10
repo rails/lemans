@@ -22,6 +22,10 @@ module BenchFixture
 
   def load_task(config = load_config) = config.tasks.fetch(0)
 
+  def run_trial(task = load_task, environment:, agent: "oracle", **)
+    Lemans::Environments.stub(:build, environment.method(:build)) { Lemans::Trial.new(task, agent:, **).run }
+  end
+
   def with_task_dir(name)
     Dir.mktmpdir do |dir|
       task_dir = Pathname(dir).join(name)

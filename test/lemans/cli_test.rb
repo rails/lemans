@@ -4,6 +4,8 @@ require "test_helper"
 require "lemans/cli"
 
 class CLITest < Minitest::Test
+  include BenchFixture
+
   def teardown
     Lemans::Agents.unregister("required-agent")
     Lemans::Environments.unregister("required-backend")
@@ -69,6 +71,44 @@ class CLITest < Minitest::Test
 
       assert_includes Lemans::Environments.names, "required-backend"
       assert_includes err, "no matching results"
+    end
+  end
+
+  def test_run_reports_only_missing_selections
+    with_task_dir("sample") do |task_dir|
+      bench = task_dir.parent
+      bench.join("bench.yml").write("tasks: .\n")
+      error_for = lambda do |*flags|
+        _, err = capture_io do
+          assert_raises(SystemExit) { Lemans::CLI.start([ "run", "--bench", bench.to_s, *flags ]) }
+        end
+        err.strip
+      end
+
+      Miniswen.stub(:refresh_registry!, -> { flunk "incomplete runs must stop before setup" }) do
+        assert_equal "lemans: specify --agent (or agent.name in bench.yml) and --model (or agent.model in bench.yml)", error_for.()
+        assert_equal "lemans: specify --model (or agent.model in bench.yml)", error_for.("--agent", "miniswen")
+        assert_equal "lemans: specify --agent (or agent.name in bench.yml)", error_for.("--model", "m")
+      end
+      out, = capture_io { Lemans::CLI.start([ "tasks", "--bench", bench.to_s ]) }
+      assert_includes out, "sample"
+    end
+  end
+
+  def test_run_combines_config_and_cli_selections
+    with_task_dir("sample") do |task_dir|
+      bench = task_dir.parent
+      bench.join("bench.yml").write("tasks: .\nagent: { name: miniswen }\n")
+      task_dir.join("bench.yml").write("agent: { timeout: 1h }\n")
+      cli = Lemans::CLI.new([], { bench: bench.to_s, model: %w[a b], runs_dir: bench.join("runs").to_s })
+      selections = []
+      capture_attempts = ->(runner, _store, _tasks) { selections.concat(runner.attempts.map { [ it.result.agent, it.model ] }) }
+
+      Miniswen.stub(:refresh_registry!, nil) do
+        cli.stub(:execute, capture_attempts) { cli.run_bench }
+      end
+
+      assert_equal [ %w[miniswen a], %w[miniswen b] ], selections
     end
   end
 end

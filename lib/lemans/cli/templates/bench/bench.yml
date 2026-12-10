@@ -14,8 +14,8 @@ version: 1
 #   commands: [bin/sandbox-setup]
 
 environment:
-  # Where to run sandboxes (Daytona or Docker)
-  # backend: daytona # or docker
+  # Where to run sandboxes (Docker or a backend loaded with --require)
+  # backend: docker
   # The shared sandbox image, one of:
   # - a Dockerfile, built once per content digest and reused across trials.
   #   This bench's environment/Dockerfile is the default — used here:
@@ -30,7 +30,7 @@ environment:
   # here, and the seed patch (environment.patch) is applied here:
   # workdir: /app
 
-  # Remote sandbox configuration (e.g., for Daytona)
+  # Sandbox resources
   resources:
     cpus: 2
     memory: 2GB

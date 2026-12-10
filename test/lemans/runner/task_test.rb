@@ -54,7 +54,7 @@ class RunnerTaskTest < Minitest::Test
       assert_equal Lemans::VERSION, written[:lemans_version]
       assert_match(/\A[0-9a-f]{16}\z/, written[:profile_digest])
       assert_match(/\A[0-9a-f]{16}\z/, written[:task_digest])
-      assert_in_delta 0.0, written.dig(:usage, :cost_usd)
+      assert_in_delta 0.0, written.dig(:usage, :estimated_cost_usd)
       assert_kind_of Numeric, written[:duration]
       assert_includes written[:phases].map { it[:name] }, "verifier"
     end

@@ -23,21 +23,20 @@ Gem::Specification.new do |spec|
     "rubygems_mfa_required" => "true"
   }
 
-  spec.files = Dir["lib/**/*", "exe/lemans", "exe/lemans-remote", "exe/lemans-viewer", "CHANGELOG.md", "LICENSE.txt", "README.md"]
+  spec.files = Dir["lib/**/*", "examples/**/*", "exe/lemans", "exe/lemans-viewer", "lemans.gemspec", "CHANGELOG.md", "LICENSE.txt", "README.md"]
   spec.require_paths = [ "lib" ]
 
   spec.bindir = "exe"
-  spec.executables = %w[lemans lemans-remote lemans-viewer]
+  spec.executables = %w[lemans lemans-viewer]
 
   spec.add_dependency "concurrent-ruby", "~> 1.3"
   spec.add_dependency "csv", "~> 3.3"
-  spec.add_dependency "daytona", "~> 0.203"
   spec.add_dependency "faraday", "~> 2.14", ">= 2.14.4"
   spec.add_dependency "faraday-multipart", "~> 1.1"
   spec.add_dependency "rack", "~> 3.1"
   spec.add_dependency "rackup", "~> 2.2"
   spec.add_dependency "rexml", "~> 3.4"
-  spec.add_dependency "ruby_llm", "~> 2.1.1"
+  spec.add_dependency "ruby_llm", "~> 2.2.3"
   spec.add_dependency "thor", "~> 1.5"
   spec.add_dependency "webrick", "~> 1.9"
   spec.add_dependency "zeitwerk", "~> 2.8"

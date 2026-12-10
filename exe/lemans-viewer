@@ -284,7 +284,7 @@ module LemansViewer # :nodoc: all
       time: { label: "time", key: r => r.started_at, numeric: true },
       duration: { label: "duration", key: r => r.duration, numeric: true },
       tokens: { label: "tokens", key: r => r.tokens, numeric: true },
-      cost: { label: "cost", key: r => r.cost_usd, numeric: true },
+      cost: { label: "cost", key: r => r.estimated_cost_usd, numeric: true },
       score: { label: "score", key: r => r.reward, numeric: true },
       credit: { label: "credit", key: r => r.credit, numeric: true },
       progress: { label: "progress", key: r => r.total_steps ? r.completed_steps / r.total_steps : null, numeric: true },
@@ -390,7 +390,7 @@ module LemansViewer # :nodoc: all
     function tally(rows) {
       const scored = rows.filter(r => r.scored).length;
       const solved = rows.filter(r => (r.reward || 0) >= 1).length;
-      const cost = rows.reduce((sum, r) => sum + (r.cost_usd || 0), 0);
+      const cost = rows.reduce((sum, r) => sum + (r.estimated_cost_usd || 0), 0);
       const rank = scored > 0 ? ` (${Math.round(100 * solved / scored)}%)` : "";
       return `${rows.length} trials: ${scored} scored, ${rows.length - scored} invalid, ${solved} solved${rank} · $${cost.toFixed(4)}`;
     }
@@ -510,7 +510,7 @@ module LemansViewer # :nodoc: all
         fractional && el("td", { class: "num" }, fmt.num(r.credit)),
         multistep && el("td", { class: "num", title: "steps completed / task steps" }, fmt.progress(r)),
         el("td", {}, outcomeBadge(r)),
-        el("td", { class: "num" }, fmt.cost(r.cost_usd)),
+        el("td", { class: "num" }, fmt.cost(r.estimated_cost_usd)),
         el("td", { class: "num" }, fmt.int(r.steps)),
         el("td", { class: "num" }, fmt.int(r.tokens)),
         el("td", { class: "num" }, fmt.duration(r.duration)),
@@ -569,7 +569,7 @@ module LemansViewer # :nodoc: all
           row.credit !== row.reward && fact("credit", fmt.num(row.credit)),
           row.completed_steps !== null && row.completed_steps !== undefined && fact("progress", fmt.progress(row)),
           ...Object.entries(row.features || {}).map(([name, passed]) => fact(`feat:${name}`, fmt.feature(passed))),
-          fact("cost", fmt.cost(row.cost_usd)),
+          fact("cost", fmt.cost(row.estimated_cost_usd)),
           fact("steps", fmt.int(row.steps)),
           fact("tokens", `${fmt.int(usage.input_tokens)} in · ${fmt.int(usage.output_tokens)} out · ${fmt.int(usage.cached_tokens)} cached`),
           fact("duration", fmt.duration(row.duration)),

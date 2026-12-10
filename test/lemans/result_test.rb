@@ -52,38 +52,67 @@ class ResultTest < Minitest::Test
     assert_raises(ArgumentError) { build_result.phase_finished(:one) }
   end
 
+  def test_trial_and_phase_durations
+    result = build_result
+    start = Time.utc(2026, 12, 1, 0, 0, 0, 125_000)
+    result.phase_started(:environment_setup, start)
+    assert_nil result.duration
+    assert_nil result.as_json.fetch(:phases).first.fetch(:duration)
+
+    result.phase_finished(:environment_setup, start + 1.25)
+    result.phase_started(:agent, start + 2)
+    result.phase_finished(:agent, start + 5.75)
+    result.phase_started(:verifier, start + 6)
+    result.phase_finished(:verifier, start + 8.25)
+
+    data = JSON.parse(JSON.generate(result.as_json), symbolize_names: true)
+    assert_equal 8.3, data.fetch(:duration)
+    assert_equal [ 1.3, 3.8, 2.3 ], data.fetch(:phases).map { it.fetch(:duration) }
+    assert_equal data[:duration], (Time.iso8601(data[:finished_at]) - Time.iso8601(data[:started_at])).round(1)
+
+    data[:phases].each { it.delete(:duration) }
+    restored = Lemans::Result.from_json(data)
+    assert_equal [ 1.3, 3.8, 2.3 ], restored.as_json.fetch(:phases).map { it.fetch(:duration) }
+  end
+
   def test_usage_plus
-    source = Lemans::Result::CostSource.new(name: :model_registry, model: "m", priced_as: "m", registry: "r")
     first = Lemans::Result::Usage.new(input_tokens: 100, output_tokens: 10, cached_tokens: 50, steps: 3,
-                                      cost_usd: 0.5, cost_source: nil)
+                                      estimated_cost_usd: 0.5, billed_cost_usd: 0.01)
     second = Lemans::Result::Usage.new(input_tokens: 200, output_tokens: 20, cached_tokens: 60, steps: 4,
-                                       cost_usd: 0.25, cost_source: source)
+                                       estimated_cost_usd: 0.25, billed_cost_usd: 0.0)
     total = first + second
 
+    assert_raises(ArgumentError) { Lemans::Result::Usage.new(**first.to_h.except(:billed_cost_usd)) }
+    legacy = first.to_h.except(:estimated_cost_usd).merge(cost_usd: 0.5, cost_source: { name: "provider_reported" }, reasoning_tokens: 2, cache_write_tokens: 4)
+    assert_equal first, Lemans::Result::Usage.from_json(legacy)
+    assert_nil Lemans::Result::Usage.from_json(legacy.merge(estimated_cost_usd: nil)).estimated_cost_usd
+    assert_nil Lemans::Result::Usage.from_json(legacy.except(:billed_cost_usd)).billed_cost_usd
+    assert_equal %i[input_tokens output_tokens cached_tokens steps estimated_cost_usd billed_cost_usd], first.as_json.keys
     assert_equal 300, total.input_tokens
     assert_equal 30, total.output_tokens
     assert_equal 110, total.cached_tokens
     assert_equal 7, total.steps
-    assert_in_delta 0.75, total.cost_usd
-    assert_equal source, total.cost_source
+    assert_in_delta 0.75, total.estimated_cost_usd
+    assert_in_delta 0.01, total.billed_cost_usd
+    assert_equal total, total + Lemans::Result::Usage.zero
+    assert_equal total, Lemans::Result::Usage.zero + total
 
-    unknown = total + Lemans::Result::Usage.new(input_tokens: 1, output_tokens: 1, cached_tokens: 0, steps: 1,
-                                                cost_usd: nil, cost_source: nil)
-
-    assert_nil unknown.cost_usd
-    assert_equal source, unknown.cost_source
+    assert_equal total.with(estimated_cost_usd: nil), first + second.with(estimated_cost_usd: nil)
+    assert_equal first.with(billed_cost_usd: nil), first + Lemans::Result::Usage.zero.with(billed_cost_usd: nil)
   end
 
   def test_step_completed
     result = build_result
     usage = Lemans::Result::Usage.new(input_tokens: 10, output_tokens: 5, cached_tokens: 0, steps: 2,
-                                      cost_usd: 0.1, cost_source: nil)
+                                      estimated_cost_usd: 0.1, billed_cost_usd: 0.02)
     result.step_completed!(:completed, usage, duration: 3.0)
+    result.phase_started(:"agent.2")
 
     assert_equal :completed, result.status
     assert_predicate result, :scored?
-    assert_in_delta 0.1, result.usage.cost_usd
+    assert_equal usage, result.usage
 
+    result.phase_finished(:"agent.2")
     result.step_completed!(:step_limit_reached, usage, duration: 4.0)
 
     assert_equal 2, result.steps.size
@@ -92,7 +121,54 @@ class ResultTest < Minitest::Test
 
     assert_equal :step_limit_reached, result.status
     assert_equal 4, result.usage.steps
-    assert_in_delta 0.2, result.usage.cost_usd
+    assert_in_delta 0.2, result.usage.estimated_cost_usd
+    stored = Lemans::Result.from_json(JSON.parse(JSON.generate(result.as_json), symbolize_names: true))
+    assert_in_delta 0.04, stored.usage.billed_cost_usd
+    assert_in_delta 0.02, stored.steps.last.usage.billed_cost_usd
+    result.step_completed!(:completed, usage.with(billed_cost_usd: nil))
+    assert_in_delta 0.3, result.usage.estimated_cost_usd
+    assert_nil result.as_json.fetch(:usage).fetch(:billed_cost_usd)
+  end
+
+  def test_missing_session_usage_stays_unknown
+    result = build_result
+    unknown = { input_tokens: nil, output_tokens: nil, cached_tokens: nil, steps: nil, estimated_cost_usd: nil, billed_cost_usd: nil }
+    assert_equal({ input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, estimated_cost_usd: 0.0, billed_cost_usd: 0.0 },
+                 result.as_json.fetch(:usage))
+    assert_equal unknown, build_result.completed!(:completed).as_json.fetch(:usage)
+
+    [ Lemans::Result::Usage.zero, nil, Lemans::Result::Usage.zero ].each do |usage|
+      result.step_completed!(:completed, usage)
+    end
+    data = JSON.parse(JSON.generate(result.as_json), symbolize_names: true)
+    assert_equal unknown, data.fetch(:usage)
+    assert_equal unknown, data.fetch(:steps)[1].fetch(:usage)
+
+    data.delete(:usage)
+    data.fetch(:steps)[1].delete(:usage)
+    stored = Lemans::Result.from_json(data)
+
+    assert_equal unknown, stored.usage.as_json
+    assert_equal [ 0, nil, 0 ], stored.steps.map { it.usage.steps }
+  end
+
+  def test_incomplete_usage
+    usage = Lemans::Result::Usage.new(input_tokens: 10, output_tokens: 3, cached_tokens: 0, steps: 1,
+                                      estimated_cost_usd: 0.25, billed_cost_usd: 0.125)
+    usage.members.each do |field|
+      incomplete = usage.with(field => nil)
+      single = build_result.completed!(:completed, incomplete).graded!(1.0)
+      multistep = build_result.step_completed!(:completed, usage)
+      multistep.step_completed!(:completed, incomplete)
+      multistep.step_completed!(:completed, usage)
+
+      assert_equal 1.0, single.reward
+      assert_equal incomplete.to_h, single.as_json.fetch(:usage)
+      assert_equal [ usage, incomplete, usage ], multistep.steps.map(&:usage)
+      assert_equal (usage + usage + usage).with(field => nil), multistep.usage
+      stored = Lemans::Result.from_json(JSON.parse(JSON.generate(multistep.as_json), symbolize_names: true))
+      assert_equal multistep.usage, stored.usage
+    end
   end
 
   def test_json_round_trip
@@ -129,14 +205,15 @@ class ResultTest < Minitest::Test
     assert_equal :completed, result.status
     assert_predicate result, :scored?
     assert_in_delta 1.0, result.credit
-    assert_in_delta 12.3, result.duration
+    assert_in_delta 60.0, result.duration
+    assert_in_delta 27.5, Lemans::Result.from_json(data.merge(duration: 27.5)).duration
     assert_equal "abc", result.revision.commit
     assert_equal %i[environment_setup], result.phases.map(&:name)
   end
 
   def failed_multistep_result
     usage = Lemans::Result::Usage.new(input_tokens: 10, output_tokens: 5, cached_tokens: 0, steps: 2,
-                                      cost_usd: 0.1, cost_source: nil)
+                                      estimated_cost_usd: 0.1, billed_cost_usd: nil)
     source = build_result
     t0 = Time.utc(2026, 10, 5, 7, 0, 0)
     [ [ :environment_setup, 0, 10 ], [ :"agent.1", 10, 100 ], [ :"verifier.1", 105, 120 ],
@@ -168,7 +245,7 @@ class ResultTest < Minitest::Test
 
     assert_equal Lemans::Result::Restart.new(trial: source.id, step: 3), result.restarted_from
     assert_equal 2, result.steps.size
-    assert_in_delta 0.2, result.usage.cost_usd
+    assert_in_delta 0.2, result.usage.estimated_cost_usd
     assert_equal %i[environment_setup agent.1 verifier.1 agent.2 verifier.2], result.phases.map(&:name)
 
     # The settled phases end now, the new setup moved back in front of them
@@ -224,10 +301,11 @@ class ResultTest < Minitest::Test
     assert_equal now - 10, recovered.phases.last.finished_at
 
     # A reverification carries the graded step along with its agent phase.
-    reverified = restarted(source, step: 2, mode: :reverify, names: %i[agent.1 verifier.1 agent.2], now:)
+    reverified = restarted(source, step: 2, mode: :reverify, names: %i[agent.1 agent.2], now:)
 
     assert_equal 2, reverified.steps.size
-    assert_equal %i[environment_setup agent.1 verifier.1 agent.2], reverified.phases.map(&:name)
+    assert_equal %i[environment_setup agent.1 agent.2], reverified.phases.map(&:name)
+    assert_in_delta 0.2, reverified.usage.estimated_cost_usd
     assert_equal now, reverified.phases.last.finished_at
 
     # A single-step run graded before keeps its agent outcome and usage.

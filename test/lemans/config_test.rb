@@ -20,11 +20,21 @@ class ConfigTest < Minitest::Test
   def test_defaults
     config = Lemans::Config.new
 
-    assert_equal "miniswen", config.agent_name
+    assert_nil config.agent_name
+    assert_empty config.models
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
-    assert_equal "daytona", config.backend
     assert_empty config.tasks
+  end
+
+  def test_backend_precedence
+    assert_equal "docker", Lemans::Config.new.backend
+
+    environment = Lemans::Config::Environment.from_config("backend" => "bench-backend")
+    config = Lemans::Config.new(environment:)
+    assert_equal "bench-backend", config.backend
+    config.load_options(backend: "cli-backend")
+    assert_equal "cli-backend", config.backend
   end
 
   def test_tasks
@@ -215,6 +225,7 @@ class ConfigTest < Minitest::Test
       root.join("environment").mkpath
       root.join("environment/Dockerfile").write("FROM scratch\n")
       root.join("bench.yml").write(<<~YAML)
+        instruction_suffix: Follow the project conventions.
         agent:
           name: miniswen
           model: m
@@ -240,6 +251,8 @@ class ConfigTest < Minitest::Test
 
       assert_same config, light.config
       assert_same config, heavy.config.parent
+      assert_equal "Go.\n\nFollow the project conventions.\n", light.instruction
+      assert_equal light.instruction, heavy.instruction
       assert_in_delta 1800, light.config.agent.timeout
       assert_in_delta 10_800, heavy.config.agent.timeout
       assert_equal 100, heavy.config.agent.step_limit

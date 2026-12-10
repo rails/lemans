@@ -44,11 +44,11 @@ class ConfigAgentTest < Minitest::Test
     assert_nil agent.environment.network.hosts
   end
 
-  def test_missing_model
-    error = assert_raises(Lemans::ConfigError) do
-      Lemans::Config::Agent.from_config(full_config.except("model"))
-    end
+  def test_settings_without_a_selection
+    agent = Lemans::Config::Agent.from_config(full_config.except("name", "model"))
 
-    assert_equal "agent.model must be provided", error.message
+    assert_nil agent.name
+    assert_empty agent.models
+    assert_equal 200, agent.step_limit
   end
 end

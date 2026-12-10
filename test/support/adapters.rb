@@ -5,10 +5,10 @@ require "fileutils"
 # A sandbox made of a Hash, so the phases around verification can be tested without
 # paying for one. It answers only the commands the harness actually issues.
 class TestEnvironment < Lemans::Environment
-  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies
+  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches
 
-  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil)
-    super(image: nil, resources: nil, network: nil)
+  def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil, labels: {}, network: nil, image: nil, resources: nil, **)
+    super(image:, resources:, network:, labels:, **)
     @files = files
     @on_command = on_command
     @fails = fails
@@ -17,9 +17,23 @@ class TestEnvironment < Lemans::Environment
     @uploads = []
     @commands = []
     @timeouts = []
+    @fresh_sandboxes = []
+    @submitted_patches = []
     @policies = []
     @stopped = false
     @trees = 0
+  end
+
+  def build(_backend, network:, labels:, **)
+    if labels.fetch("lemans.phase") == "agent"
+      @network = network
+      @labels = labels
+      return self
+    end
+
+    sandbox = TestEnvironment.new(on_command: @on_command, fails: @fails, refuses: @refuses, crashes: @crashes, network:, labels:)
+    fresh_sandboxes << sandbox
+    sandbox
   end
 
   def start = self
@@ -34,6 +48,7 @@ class TestEnvironment < Lemans::Environment
     case command
     when /\Afind (\S+) -type f -print0\z/ then find(Regexp.last_match(1))
     when /\Acat (\S+)\z/ then read(Regexp.last_match(1))
+    when /\Aif test -f (\S+); then cat \1; fi\z/ then result(0, files.fetch(Regexp.last_match(1), ""))
     when /\Arm -f (\S+)\z/ then removed(Regexp.last_match(1))
     when /\Atest -e (\S+)\z/ then present(Regexp.last_match(1))
     when /\Atest -d (\S+)\z/ then directory(Regexp.last_match(1))
@@ -45,7 +60,10 @@ class TestEnvironment < Lemans::Environment
     end
   end
 
-  def upload(local_path, remote_path) = @uploads << [ local_path.to_s, remote_path.to_s ]
+  def upload(local_path, remote_path)
+    @uploads << [ local_path.to_s, remote_path.to_s ]
+    @submitted_patches << File.binread(local_path) if remote_path == Lemans::Trial::Patch::REMOTE_PATCH
+  end
 
   def download(remote_path, local_path)
     FileUtils.mkdir_p(File.dirname(local_path.to_s))
@@ -124,7 +142,7 @@ class TestStore < Lemans::Store
   def save_artifact(_result, contents, path:, force: false)
     return if files.key?(path.to_s) && !force
 
-    files[path.to_s] = contents.is_a?(String) ? contents : File.read(contents)
+    files[path.to_s] = contents.is_a?(String) ? contents : contents.read
   end
 
   def artifacts(_result) = files.keys.sort

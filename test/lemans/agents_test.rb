@@ -26,6 +26,18 @@ class AgentsTest < Minitest::Test
     assert_instance_of Lemans::Agents::Oracle, Lemans::Agents.build("oracle", profile: config)
   end
 
+  def test_response_requires_outcome_and_usage
+    response = Lemans::Agent::Response
+    outcome = Lemans::Result::Outcome.new(:completed)
+    usage = Lemans::Result::Usage.zero
+
+    assert_raises(ArgumentError) { response.new(usage:) }
+    assert_raises(ArgumentError) { response.new(outcome:) }
+    assert_raises(ArgumentError) { response.new(outcome: nil, usage:) }
+    assert_raises(ArgumentError) { response.new(outcome: :completed, usage:) }
+    assert_raises(ArgumentError) { response.new(outcome:, usage: nil) }
+  end
+
   def test_override_builtin
     config = Lemans::Config::Agent.new("oracle", "some/model")
     Lemans::Agents.register("oracle", TestAgent)
@@ -39,12 +51,13 @@ class AgentsTest < Minitest::Test
   end
 
   def test_unknown_agent
+    known = Lemans::Agents.names + [ TestAgent::NAME ]
     Lemans::Agents.register(TestAgent::NAME, TestAgent)
 
     error = assert_raises(Lemans::ConfigError) do
       Lemans::Agents.build("nope", profile: Lemans::Config::Agent.new("nope", "some/model"))
     end
 
-    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, miniswen-installed, test-agent)", error.message
+    assert_equal "unknown agent \"nope\" (known: #{known.join(", ")})", error.message
   end
 end

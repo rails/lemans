@@ -9,10 +9,7 @@ module Lemans
         def from_config(data)
           return if data.nil?
 
-          name = data.fetch("name")
-          model = data.fetch("model")
-
-          conf = new(name, model)
+          conf = new(data["name"], data["model"])
 
           conf.step_limit = integer!(data["step_limit"]) if data["step_limit"]
           conf.cost_limit = float!(data["cost_limit"]) if data["cost_limit"]
@@ -25,8 +22,6 @@ module Lemans
           end
 
           conf
-        rescue KeyError => e
-          raise ConfigError, "agent.#{e.key} must be provided"
         end
       end
 
@@ -51,7 +46,7 @@ module Lemans
 
       Environment = Struct.new(:network, keyword_init: true)
 
-      def initialize(name, model)
+      def initialize(name = nil, model = nil)
         @name = name
         @models = Array(model)
         @step_limit = 100

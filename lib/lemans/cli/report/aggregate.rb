@@ -10,8 +10,7 @@ module Lemans
       # task, agent, model — "task-model" reads as two columns.
       class Aggregate
         KEYS = %i[task agent model].freeze
-        METRICS = %i[score credit features time cost steps tokens].freeze
-        METRIC_SOURCES = { credit: :credit, time: :duration, cost: :cost_usd, steps: :steps, tokens: :tokens }.freeze
+        METRICS = (%i[score credit features] + DURATION_COLUMNS + USAGE_COLUMNS).freeze
 
         attr_reader :report, :keys
 
@@ -41,14 +40,12 @@ module Lemans
         end
 
         def to_rows
-          metrics = METRICS - [ (:credit unless report.fractional?), (:features unless report.features?) ].compact
-          columns = keys + metrics + report.shown_feature_columns
-          columns -= Report.hidden_columns(report.hide_columns, allowed: columns)
-          [ columns.map(&:to_s) ] +
+          columns = report.visible_columns(keys + METRICS + report.feature_columns)
+          [ Report.table_headers(columns) ] +
             @groups.map do |group|
               columns.map do |column|
                 if keys.include?(column) then display_key(column, group[column])
-                elsif metrics.include?(column) then cell(column, group)
+                elsif METRICS.include?(column) then cell(column, group)
                 else pass_rate(group[column])
                 end
               end
@@ -56,7 +53,7 @@ module Lemans
         end
 
         def to_csv
-          columns = keys + %i[solved attempts credit features_passed features_total duration cost_usd steps tokens]
+          columns = keys + %i[solved attempts credit features_passed features_total] + DURATION_COLUMNS + USAGE_COLUMNS
           CSV.generate do |csv|
             csv << columns + report.shown_feature_columns
             @groups.each do |group|
@@ -77,7 +74,7 @@ module Lemans
           elsif report.feature_columns.include?(column) then group[column] && Rational(*group[column])
           elsif column == :features then group[:features_total] && Rational(group[:features_passed], group[:features_total])
           elsif column == :score then [ Rational(group[:solved], group[:attempts]), group[:attempts] ]
-          else group[METRIC_SOURCES.fetch(column)]
+          else group[column]
           end
         end
 
@@ -89,10 +86,8 @@ module Lemans
             solved: Report.tally(group)[:solved],
             attempts: group.size,
             credit: mean(task_means(tasks, :credit)),
-            duration: median(task_means(tasks, :duration)),
-            cost_usd: mean(task_means(tasks, :cost_usd)),
-            steps: mean(task_means(tasks, :steps)),
-            tokens: mean(task_means(tasks, :tokens)),
+            **DURATION_COLUMNS.to_h { |column| [ column, median(task_means(tasks, column)) ] },
+            **USAGE_COLUMNS.to_h { |column| [ column, mean(task_means(tasks, column)) ] },
             **features_sum(group),
             **report.feature_columns.to_h { [ it, feature_tally(group, it) ] }
           )
@@ -119,10 +114,11 @@ module Lemans
           when :score then "#{group[:solved]}/#{group[:attempts]}"
           when :credit then mean_display(group[:credit], 2)
           when :features then group[:features_total] ? "#{group[:features_passed]}/#{group[:features_total]}" : "-"
-          when :time then Report.duration_display(group[:duration])
-          when :cost then Report.cost_display(group[:cost_usd])
+          when *DURATION_COLUMNS then Report.duration_display(group[metric])
+          when :cost_usd, :estimated_cost_usd, :billed_cost_usd then Report.cost_display(group[metric])
           when :steps then mean_display(group[:steps], 1)
-          when :tokens then Report.tokens_display(group[:tokens])
+          when :cache_ratio then Report.percent_display(group[metric])
+          when :tokens, :input_tokens, :cached_tokens, :output_tokens then Report.tokens_display(group[metric])
           end
         end
 
