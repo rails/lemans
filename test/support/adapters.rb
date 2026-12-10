@@ -141,7 +141,7 @@ class TestStore < Lemans::Store
   def save_artifact(_result, contents, path:, force: false)
     return if files.key?(path.to_s) && !force
 
-    files[path.to_s] = contents.is_a?(String) ? contents : File.read(contents)
+    files[path.to_s] = contents.is_a?(String) ? contents : contents.read
   end
 
   def artifacts(_result) = files.keys.sort

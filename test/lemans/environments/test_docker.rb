@@ -117,6 +117,17 @@ class DockerEnvironmentTest < Minitest::Test
     assert_operator result.duration, :>=, 0
   end
 
+  def test_capture_large_output
+    command = 'STDOUT.sync = true; print "begin", "x" * 250_000; warn "end"; exit 3'
+    result = environment_for.send(:capture, RbConfig.ruby, "-e", command, timeout: 10)
+
+    assert_equal 3, result.exit_code
+    assert_equal "begin" + "x" * 250_000 + "end\n", result.output
+    assert_equal "begin", result.open_output { it.read(5) }
+  ensure
+    result&.close
+  end
+
   def test_upload
     environment, calls = started
 
@@ -172,9 +183,10 @@ class DockerEnvironmentTest < Minitest::Test
 
   def scripted(environment, answers: {})
     calls = []
-    environment.define_singleton_method(:capture) do |*argv, timeout:, on_output: nil|
+    environment.define_singleton_method(:capture) do |*argv, timeout:, command: argv.join(" "), on_output: nil|
       calls << { argv:, timeout: }
-      answers.fetch(argv[1..2].join(" ")) { answers.fetch(argv[1], [ 0, "" ]) }
+      exit_code, output = answers.fetch(argv[1..2].join(" ")) { answers.fetch(argv[1], [ 0, "" ]) }
+      Lemans::Environment::ExecResult.new(command:, exit_code:, output:, duration: 0)
     end
     calls
   end

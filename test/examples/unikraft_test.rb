@@ -48,13 +48,13 @@ class UnikraftEnvironmentTest < Minitest::Test
     end
     success = { status: "success" }
     plugin.expect(:request, success, method: :get, path: "/commands", body: nil, timeout: Numeric)
-    plugin.expect(:request, success.merge(data: { uuid: "cmd", capped: true, logs: logs("one", available: 5) })) do |method:, path:, **|
+    plugin.expect(:request, success.merge(data: { uuid: "cmd", capped: true, logs: logs("one", available: 5).merge(stderr: Base64.strict_encode64("err"), stderr_available: 3) })) do |method:, path:, **|
       method == :post && path == "/commands"
     end
     plugin.expect(:bytes, "12".b, method: :get, path: "/commands/cmd/logs/raw/stdout", headers: { "Range" => "bytes=3-4" })
-    plugin.expect(:request, success, method: :post, path: "/commands/cmd/logs/release", body: { stdout: 5, stderr: 0 })
+    plugin.expect(:request, success, method: :post, path: "/commands/cmd/logs/release", body: { stdout: 5, stderr: 3 })
     plugin.expect(:request, success.merge(data: { exitcode: 23 }), method: :get, path: "/commands/cmd", body: nil)
-    plugin.expect(:request, success.merge(data: logs("two", first: 5)), method: :get, path: "/commands/cmd/logs", body: nil)
+    plugin.expect(:request, success.merge(data: logs("two", first: 5).merge(stderr_first: 3, stderr_available: 3)), method: :get, path: "/commands/cmd/logs", body: nil)
     plugin.expect(:request, success, method: :delete, path: "/commands/cmd", body: nil)
 
     with_sdk(platform, plugin) do |backend|
@@ -62,7 +62,7 @@ class UnikraftEnvironmentTest < Minitest::Test
       result = backend.exec("work")
 
       assert_equal 23, result.exit_code
-      assert_equal "one12two", result.output
+      assert_equal "one12twoerr", result.output
       assert_silent { 2.times { backend.stop } }
     end
     platform.verify

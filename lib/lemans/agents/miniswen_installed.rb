@@ -56,7 +56,7 @@ module Lemans
         rescue StandardError => e
           raise InfrastructureError,
                 "miniswen-installed: no usable result file (exit #{run.exit_code}, #{e.message}): " \
-                "#{run.output.to_s[0, 2000]}"
+                "#{run.output(limit: 2000)}"
         end
         [ result, OUTCOME_FOR_STATUS.fetch(result.status) ]
       end

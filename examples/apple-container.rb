@@ -49,12 +49,10 @@ class AppleContainerEnvironment < Lemans::Environment
 
   def exec(command, timeout: nil, env: {})
     timeout ||= DEFAULT_TIMEOUT
-    started = now
     env = proxy_env.merge(env)
     argv = [ "exec", *env.flat_map { |key, value| [ "--env", "#{key}=#{value}" ] },
              container, "timeout", timeout.to_i.to_s, "bash", "-c", command ]
-    exit_code, output = capture(*argv, timeout: timeout + 30)
-    ExecResult.new(command:, exit_code:, output:, duration: (now - started).round(3))
+    capture(*argv, command:, timeout: timeout + 30)
   end
 
   def upload(local_path, remote_path) = container!("cp", local_path.to_s, "#{container}:#{remote_path}")
@@ -92,7 +90,7 @@ class AppleContainerEnvironment < Lemans::Environment
   end
 
   def build_image!(spec)
-    return if capture("image", "inspect", spec.name, timeout: 60).first.zero?
+    return if capture("image", "inspect", spec.name, timeout: 60).success?
 
     container!("build", "--tag", spec.name, "--file", spec.dockerfile_path.to_s, spec.context_dir.to_s,
                timeout: build_timeout)
@@ -112,7 +110,7 @@ class AppleContainerEnvironment < Lemans::Environment
 
   def wait_for_proxy!(attempts: 50)
     attempts.times do
-      return if capture("logs", proxy_name, timeout: 60).last.include?("listening on")
+      return if capture("logs", proxy_name, timeout: 60).output.include?("listening on")
 
       sleep 0.2
     end
@@ -120,7 +118,7 @@ class AppleContainerEnvironment < Lemans::Environment
   end
 
   def proxy_address
-    status = JSON.parse(container!("inspect", proxy_name)).first.fetch("status")
+    status = JSON.parse(container!("inspect", proxy_name).output).first.fetch("status")
     status.fetch("networks").find { it["network"] == internal_network }.fetch("ipv4Address").split("/").first
   end
 
@@ -142,27 +140,27 @@ class AppleContainerEnvironment < Lemans::Environment
   def label_args = labels.flat_map { |key, value| [ "--label", "#{key}=#{value}" ] }
 
   def container!(*argv, timeout: 60)
-    exit_code, output = capture(*argv, timeout:)
-    return output if exit_code.zero?
+    result = capture(*argv, timeout:)
+    return result if result.success?
 
-    raise Lemans::InfrastructureError, "container #{argv.first(2).join(" ")} exited #{exit_code}: #{output[0, 2000]}"
+    raise Lemans::InfrastructureError, "container #{argv.first(2).join(" ")} exited #{result.exit_code}: #{result.output(limit: 2000)}"
   end
 
-  def capture(*argv, timeout:)
-    Open3.popen2e("container", *argv) do |stdin, out, wait|
-      stdin.close
-      reader = Thread.new { out.read }
-      next [ wait.value.exitstatus || 1, reader.value.to_s.scrub ] if wait.join(timeout)
-
-      Process.kill("KILL", wait.pid)
-      wait.join
-      [ 124, reader.value.to_s.scrub ]
+  def capture(*argv, timeout:, command: argv.join(" "))
+    ExecResult.capture(command) do |output|
+      Open3.popen2e("container", *argv) do |stdin, out, wait|
+        stdin.close
+        reader = Thread.new { IO.copy_stream(out, output) }
+        timed_out = !wait.join(timeout)
+        Process.kill("KILL", wait.pid) if timed_out
+        status = wait.value
+        reader.value
+        timed_out ? 124 : (status.exitstatus || 1)
+      end
     end
   rescue Errno::ENOENT
     raise Lemans::ConfigError, "apple-container: the container CLI is not installed (brew install container)"
   end
-
-  def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 end
 
 Lemans::Environments.register(AppleContainerEnvironment::NAME, AppleContainerEnvironment)

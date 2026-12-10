@@ -24,16 +24,17 @@ class ShellTest < Minitest::Test
   end
 
   def test_long_command_wait_and_paginated_output
+    first_page = "x" * 200_000
     toolbox = ScriptedToolbox.new(
       { "id" => "p1", "state" => "running", "logs" => { "frames" => [], "eof" => false } },
       { "reason" => "timed_out" }, { "state" => "running" }, { "reason" => "exited", "exitCode" => 0 },
-      { "frames" => [ { "channel" => "stdout", "data" => "first" } ], "nextCursor" => "next", "eof" => false },
+      { "frames" => [ { "channel" => "stdout", "data" => first_page } ], "nextCursor" => "next", "eof" => false },
       { "frames" => [ { "channel" => "stderr", "data" => "last" } ], "eof" => true }
     )
     shell = Lemans::Environments::Daytona::Shell.new(toolbox)
     result = shell.exec("make", timeout: 600)
 
-    assert_equal [ 0, "firstlast" ], [ result.exit_code, result.output ]
+    assert_equal [ 0, first_page + "last" ], [ result.exit_code, result.output ]
     assert_equal [ :post, :get, :get, :get, :get, :get ], toolbox.requests.map(&:first)
     assert_equal %w[processes processes/p1/wait processes/p1 processes/p1/wait processes/p1/logs processes/p1/logs], toolbox.requests.map { it[1] }
     assert_equal({ cursor: "next" }, toolbox.requests.last[2][:params])

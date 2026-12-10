@@ -18,6 +18,7 @@ require "digest"
 require "open3"
 require "securerandom"
 require "shellwords"
+require "tempfile"
 require "unikraft/cloud"
 
 class UnikraftEnvironment < Lemans::Environment
@@ -49,26 +50,34 @@ class UnikraftEnvironment < Lemans::Environment
 
   def exec(command, timeout: nil, env: {})
     timeout ||= DEFAULT_TIMEOUT
-    started = now
-    args = [ "/usr/bin/timeout", "--kill-after=2s", timeout.to_s, "/bin/bash", "-c", "exec 2>&1\n#{command}" ]
-    info = plugin_request(:post, "/commands", { cmd: args, env: self.env.merge(env), req_timeout_s: 1, logs_limit: CHUNK_SIZE })
-    path = "/commands/#{info.fetch(:uuid)}"
-    streams = { stdout: "".b, stderr: "".b }
-    loop do
-      if info[:exitcode] || info[:capped]
-        read_output(path, streams, info[:logs] || plugin_request(:get, "#{path}/logs"))
-        break if info[:exitcode]
+    ExecResult.capture(command) do |output|
+      streams = { stdout: output }
+      started = now
+      args = [ "/usr/bin/timeout", "--kill-after=2s", timeout.to_s, "/bin/bash", "-c", "exec 2>&1\n#{command}" ]
+      info = plugin_request(:post, "/commands", { cmd: args, env: self.env.merge(env), req_timeout_s: 1, logs_limit: CHUNK_SIZE })
+      path = "/commands/#{info.fetch(:uuid)}"
+      offsets = { stdout: 0, stderr: 0 }
+      loop do
+        if info[:exitcode] || info[:capped]
+          read_output(path, streams, offsets, info[:logs] || plugin_request(:get, "#{path}/logs"))
+          break if info[:exitcode]
 
-        plugin_request(:post, "#{path}/logs/release", streams.transform_values(&:bytesize))
+          plugin_request(:post, "#{path}/logs/release", offsets)
+        end
+        raise Lemans::InfrastructureError, "unikraft: command did not stop after #{timeout}s" if timeout.positive? && now > started + timeout + 15
+
+        sleep 0.5
+        info = plugin_request(:get, path)
       end
-      raise Lemans::InfrastructureError, "unikraft: command did not stop after #{timeout}s" if timeout.positive? && now > started + timeout + 15
-
-      sleep 0.5
-      info = plugin_request(:get, path)
+      plugin_request(:delete, path)
+      if (stderr = streams[:stderr])
+        stderr.rewind
+        IO.copy_stream(stderr, output)
+      end
+      info.fetch(:exitcode)
+    ensure
+      streams[:stderr]&.close
     end
-    output = streams.values.join.force_encoding(Encoding::UTF_8).scrub
-    plugin_request(:delete, path)
-    ExecResult.new(command:, exit_code: info.fetch(:exitcode), output:, duration: (now - started).round(3))
   rescue Unikraft::Cloud::Error => e
     raise Lemans::InfrastructureError, "unikraft: exec failed: #{e.message}"
   end
@@ -119,21 +128,25 @@ class UnikraftEnvironment < Lemans::Environment
 
   private
 
-  def read_output(path, streams, logs)
-    streams.each do |name, bytes|
+  def read_output(path, streams, offsets, logs)
+    offsets.each do |name, offset|
       first = logs.fetch(:"#{name}_first")
       available = logs.fetch(:"#{name}_available")
-      raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete" if first > bytes.bytesize
+      raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete" if first > offset
 
+      next if offset == available
+
+      output = streams[name] ||= Tempfile.create(anonymous: true, binmode: true)
       chunk = Base64.strict_decode64(logs.fetch(name))
-      bytes << chunk.byteslice(bytes.bytesize - first..).to_s
-      while bytes.bytesize < available
-        last = [ bytes.bytesize + CHUNK_SIZE, available ].min - 1
-        chunk = @plugin.bytes(method: :get, path: "#{path}/logs/raw/#{name}", headers: { "Range" => "bytes=#{bytes.bytesize}-#{last}" })
+      offset += output.write(chunk.byteslice(offset - first..).to_s)
+      while offset < available
+        last = [ offset + CHUNK_SIZE, available ].min - 1
+        chunk = @plugin.bytes(method: :get, path: "#{path}/logs/raw/#{name}", headers: { "Range" => "bytes=#{offset}-#{last}" })
         raise Lemans::InfrastructureError, "unikraft: sandbox command output is incomplete" if chunk.empty?
 
-        bytes << chunk
+        offset += output.write(chunk)
       end
+      offsets[name] = offset
     end
   end
 
