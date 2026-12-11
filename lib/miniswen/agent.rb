@@ -638,7 +638,7 @@ module Miniswen
 
     def tool_calls_from(response)
       Array(response.tool_calls&.values).map do |call|
-        entry = { id: call.id, name: call.name, arguments: normalize_arguments(call.arguments) }
+        entry = { id: call.provider_call_id, name: call.name, arguments: call.malformed_arguments || normalize_arguments(call.arguments) }
         entry[:thought_signature] = call.thought_signature if call.thought_signature
         entry
       end

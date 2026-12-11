@@ -33,32 +33,17 @@ module Miniswen
     def retry_exceptions = super + [ Faraday::ParsingError ]
   end
 
-  # ruby_llm parses tool-call arguments while it builds the message, so one
-  # malformed call would raise and take the whole completion with it. The raw
-  # string goes through instead and bounces as a format error.
-  module LenientToolArguments
-    def parse_tool_call_arguments(tool_call, **)
+  # ruby_llm raises when the output token limit cuts a tool call short, and the
+  # whole completion is lost with it. Keep the partial arguments instead, so the
+  # call bounces and the model can retry.
+  module KeepTruncatedToolCalls
+    def parse_arguments(text, **)
       super
-    rescue RubyLLM::ToolCallParseError
-      tool_call.dig("function", "arguments")
-    end
-
-    def parse_function_call_arguments(arguments, **)
-      super
-    rescue RubyLLM::ToolCallParseError
-      arguments
-    end
-
-    def parse_arguments(arguments, *)
-      super
-    rescue RubyLLM::ToolCallParseError
-      arguments
+    rescue RubyLLM::ToolCallTruncatedError
+      { malformed_arguments: text }
     end
   end
 end
 
 RubyLLM::Transport::Connection.singleton_class.prepend(Miniswen::RetryTransientFailures)
-[ RubyLLM::Protocols::ChatCompletions::Tools, RubyLLM::Protocols::Responses::Chat, RubyLLM::Protocols::Cohere::Tools ].each do |parser|
-  parser.prepend(Miniswen::LenientToolArguments)
-  parser.singleton_class.prepend(Miniswen::LenientToolArguments)
-end
+RubyLLM::ToolCall.singleton_class.prepend(Miniswen::KeepTruncatedToolCalls)

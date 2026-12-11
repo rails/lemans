@@ -113,10 +113,10 @@ class MiniswenAgentTest < Minitest::Test
 
     result = agent.run("task")
 
-    assert_equal broken, RubyLLM::Protocols::ChatCompletions::Tools.parse_tool_calls(raw)["c1"].arguments
-    assert_equal broken, openrouter_protocol.send(:parse_tool_calls, raw)["c1"].arguments
-    assert_equal broken, RubyLLM::Protocols::Responses::Chat.parse_function_call_arguments(broken)
-    assert_equal broken, RubyLLM::Protocols::Cohere::Tools.parse_arguments(broken, nil, nil)
+    parsed = openrouter_protocol.send(:parse_tool_calls, raw, finish_reason: :max_tokens)
+    assert_equal broken, parsed.fetch("c1").malformed_arguments
+    assert_equal [ { id: "c1", name: "bash", arguments: broken } ],
+                 agent.send(:tool_calls_from, RubyLLM::Message.new(role: :assistant, content: "", tool_calls: parsed))
     assert_equal({ "command" => "ls" }, RubyLLM::Protocols::ChatCompletions::Tools.parse_tool_calls(
       [ { "id" => "c2", "function" => { "name" => "bash", "arguments" => "{\"command\":\"ls\"}" } } ]
     )["c2"].arguments)
@@ -470,7 +470,7 @@ class MiniswenAgentTest < Minitest::Test
     verbatim = RubyLLM::Message.new(role: :assistant, content: "", raw_reasoning: details,
                                     thinking: RubyLLM::Thinking.new(text: "onetwo", signature: "sig-1"))
 
-    assert_equal({ reasoning_details: details }, openrouter_protocol.send(:format_thinking, verbatim))
+    assert_equal details, openrouter_protocol.send(:render_messages, [ verbatim ]).first.fetch(:reasoning_details)
   end
 
   def test_a_transport_failure_becomes_an_infrastructure_error
