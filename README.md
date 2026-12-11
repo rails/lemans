@@ -90,7 +90,7 @@ agent:
                                  # append #<effort> (e.g. openrouter/openai/gpt-5.6-luna#xhigh) to pin the reasoning effort
   timeout: 30m
   step_limit: 100
-  cost_limit: 5.0
+  cost_limit: 5.0 # checked against the provider-billed charge, falling back to the estimated price
   # max_output_tokens: 32768                        # [optional] output cap per model call, for hosts that reserve the model's full max output out of the context window (default: the provider's)
   environment:
     network: # the sandbox network while the agent works: just enough to reach the model

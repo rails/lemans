@@ -2,6 +2,8 @@
 
 # Claude Code as a lemans agent: the CLI runs headless inside the sandbox.
 #
+# NOTE: works only with lemans 1.6.0, not yet updated for the 2.0 agent API.
+#
 #   lemans -r ./examples/claude-code.rb run --agent claude-code --model claude-sonnet-5-5
 #
 # A `#<effort>` suffix sets the effort level (low, medium, high, xhigh, max):
