@@ -90,10 +90,13 @@ module Miniswen
     def metrics_for(metrics)
       thinking = metrics[:thinking_tokens].to_i
       cached = metrics[:cached_tokens].to_i
-      named = metrics.except(:thinking_tokens).compact
+      named = metrics.except(:estimated_cost_usd, :thinking_tokens, :cache_write_tokens, :billed_cost_usd).compact
+      named[:cost_usd] = metrics[:estimated_cost_usd] if metrics[:estimated_cost_usd]
       extra = {}
       extra[:completion_tokens_details] = { reasoning_tokens: thinking } if thinking.positive?
       extra[:prompt_tokens_details] = { cached_tokens: cached } if cached.positive?
+      extra[:cache_write_tokens] = metrics[:cache_write_tokens] if metrics[:cache_write_tokens]
+      extra[:billed_cost_usd] = metrics[:billed_cost_usd] if metrics[:billed_cost_usd]
       extra.empty? ? named : named.merge(extra: extra)
     end
 
@@ -102,12 +105,12 @@ module Miniswen
         total_prompt_tokens: result.input_tokens,
         total_completion_tokens: result.output_tokens,
         total_cached_tokens: result.cached_tokens,
-        total_cost_usd: result.cost_usd,
+        total_cost_usd: result.estimated_cost_usd,
         total_steps: result.steps
       }.compact
-      return totals unless result.thinking_tokens.positive?
-
-      totals.merge(extra: { total_reasoning_tokens: result.thinking_tokens })
+      extra = { total_cache_write_tokens: result.cache_write_tokens, billed_cost_usd: result.billed_cost_usd }.compact
+      extra[:total_reasoning_tokens] = result.thinking_tokens if result.thinking_tokens.to_i.positive?
+      extra.empty? ? totals : totals.merge(extra:)
     end
   end
 end
