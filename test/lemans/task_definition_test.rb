@@ -46,6 +46,7 @@ class TaskDefinitionTest < Minitest::Test
       task = load_task(dir)
 
       assert_equal "minimal", task.name
+      assert_equal "Fix it.\n", task.instruction
       assert_equal :easy, task.difficulty
       assert_empty task.tags
       assert_empty task.metadata
@@ -188,7 +189,8 @@ class TaskDefinitionTest < Minitest::Test
 
   def test_multistep_step_projections
     with_multistep_dir do |dir|
-      task = load_task(dir)
+      config = Lemans::Config.new(instruction_suffix: "Follow the project conventions.")
+      task = Lemans::TaskDefinition.load_from_directory(config, dir)
 
       assert_predicate task, :multistep?
       assert_equal 2, task.steps
@@ -200,16 +202,12 @@ class TaskDefinitionTest < Minitest::Test
       refute_predicate first, :final_step?
       # No indexed tests: the step runs unverified rather than failing.
       refute_predicate first, :verifiable?
-      assert_includes first.instruction, "Shared preamble."
-      assert_includes first.instruction, "step one"
-      refute_includes first.instruction, "step two"
+      assert_equal "Shared preamble.\n\nDo step one.\n\nFollow the project conventions.\n", first.instruction
 
       last = task.for_step(2)
 
       assert_predicate last, :final_step?
-      assert_includes last.instruction, "Shared preamble."
-      assert_includes last.instruction, "step two"
-      refute_includes last.instruction, "step one"
+      assert_equal "Shared preamble.\n\nDo step two.\n\nFollow the project conventions.\n", last.instruction
     end
   end
 

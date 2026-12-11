@@ -3,12 +3,21 @@
 - Breaking: `cost_usd` is split into `estimated_cost_usd` (published API rates) and `billed_cost_usd` (what the provider charged, when it says) in `result.json`, `Lemans::Result::Usage` and `Miniswen::Agent::Result`. `cost_source` is gone from the first two. Old `result.json` files still load.
 - Breaking: custom agents must pass `outcome:` and `usage:` to `Lemans::Agent::Response`, for errors too.
 - Breaking(miniswen): `cost_source` is now `estimated_cost_source`.
+- Breaking: with `agent.environment.network` set to `public` (the default), commands of `miniswen-installed` can reach the internet. They used to have no network at all.
 - `lemans report` and `cost_limit` use the billed cost, falling back to the estimate.
 - Unknown token counts and costs stay unknown instead of becoming 0.
 - Failed trials record what the agent spent (unknown if it died without reporting).
 - An agent that crashes unexpectedly still leaves its patch.
 - Miniswen: a model without a published price fails the trial only if `cost_limit` is set.
 - Miniswen: record cache-write tokens.
+- Miniswen: `--public-network` lets jailed commands use the sandbox network.
+- Miniswen: `--docker` with `--jail` is an error (`--jail` used to be ignored).
+- `instruction_suffix` in `bench.yml` is appended to every task's prompt, e.g. to forbid looking up solutions.
+- `lemans init` creates a bench with public network for the agent and an `instruction_suffix` against looking up solutions.
+- `miniswen-installed` always runs the miniswen version matching lemans, even if the image has another one.
+- `miniswen-installed` no longer rounds `cost_limit`, `timeout` and `exec_timeout` down to whole numbers (a `cost_limit` of 0.5 became 0).
+- `LEMANS_MINISWEN_GEM` makes `miniswen-installed` use a locally built miniswen gem.
+- Trajectories of `miniswen` and `miniswen-installed` record the miniswen version, with the lemans version in `adapter_version`.
 
 ## [1.6.0] - 2026-11-03
 
