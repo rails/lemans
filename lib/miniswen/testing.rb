@@ -46,6 +46,10 @@ module Miniswen
 
     # Serves the test models from ruby_llm's registry lookups.
     module FindTestModels
+      def find_configured(model_id, **)
+        MODELS[model_id] || super
+      end
+
       def find(model_id, **)
         MODELS[model_id] || super
       end
