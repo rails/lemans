@@ -114,6 +114,7 @@ module Miniswen
         input_tokens: answer.fetch(:input_tokens, 95),
         output_tokens: answer.fetch(:output_tokens, 20),
         cache_read_tokens: answer.fetch(:cached_tokens, 5),
+        cache_write_tokens: answer[:cache_write_tokens],
         thinking_tokens: answer[:thinking] && 40,
         raw_reasoning: answer[:reasoning_details],
         reported_cost: answer[:reported_cost],
