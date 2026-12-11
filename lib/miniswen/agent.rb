@@ -160,28 +160,29 @@ module Miniswen
       def name = "bash"
     end
 
-    Result = Data.define(:status, :submission, :messages, :steps, :cost_source,
-                         :input_tokens, :output_tokens, :cached_tokens, :thinking_tokens, :cost_usd,
-                         :error, :cache_id) do
-      def initialize(cache_id: nil, **attributes) = super(cache_id:, **attributes)
+    Result = Data.define(:status, :submission, :messages, :steps, :estimated_cost_source,
+                         :input_tokens, :output_tokens, :cached_tokens, :thinking_tokens,
+                         :error, :cache_id, :estimated_cost_usd, :billed_cost_usd, :cache_write_tokens) do
+      def initialize(cache_id: nil, estimated_cost_usd: nil, billed_cost_usd: nil, cache_write_tokens: nil, **attributes) = super
 
       def success? = status == :submitted
 
-      def to_h = super.merge(cost_source: cost_source&.to_h, version: Miniswen::VERSION)
+      def to_h = super.merge(estimated_cost_source: estimated_cost_source&.to_h, version: Miniswen::VERSION)
 
       def self.from_h(payload)
         data = deep_symbolize(payload)
-        source = data[:cost_source]
+        source = data[:estimated_cost_source]
         new(
           status: data[:status]&.to_sym,
           submission: data[:submission],
           messages: data[:messages] || [],
           steps: data[:steps],
-          cost_source: source && CostSource.new(name: source[:name]&.to_sym, model: source[:model],
-                                                priced_as: source[:priced_as], registry: source[:registry]),
+          estimated_cost_source: source && EstimatedCostSource.new(name: source[:name]&.to_sym, model: source[:model],
+                                                                   priced_as: source[:priced_as], registry: source[:registry]),
           input_tokens: data[:input_tokens], output_tokens: data[:output_tokens],
           cached_tokens: data[:cached_tokens], thinking_tokens: data[:thinking_tokens],
-          cost_usd: data[:cost_usd],
+          cache_write_tokens: data[:cache_write_tokens],
+          estimated_cost_usd: data[:estimated_cost_usd], billed_cost_usd: data[:billed_cost_usd],
           error: data[:error], cache_id: data[:cache_id]
         )
       end
@@ -200,7 +201,7 @@ module Miniswen
       end
     end
 
-    CostSource = Data.define(:name, :model, :priced_as, :registry) do
+    EstimatedCostSource = Data.define(:name, :model, :priced_as, :registry) do
       def to_h = { name:, model:, priced_as:, registry: }.compact
     end
 
@@ -279,9 +280,8 @@ module Miniswen
     def partial_result(error)
       Result.new(
         status: :error, submission: nil, messages: @messages || [], steps: @steps.to_i,
-        cost_source: cost_source, cost_usd: @cost_known == false ? nil : @cost.to_f,
-        error: error, cache_id:,
-        **(@totals || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 })
+        error: error, cache_id:, estimated_cost_source:, estimated_cost_usd: @estimated_cost, billed_cost_usd: @billed_cost,
+        **(@totals || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 })
       )
     end
 
@@ -311,10 +311,8 @@ module Miniswen
       ]
 
       @steps = 0
-      @cost = 0.0
-      @cost_known = true
-      @cost_reported = false
-      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0 }
+      @estimated_cost = @billed_cost = @cost = 0.0
+      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 }
       @started_at = @clock.call
     end
 
@@ -323,12 +321,13 @@ module Miniswen
       @messages = answered_messages(history.messages)
 
       @steps = history.steps.to_i
-      @cost = history.cost_usd.to_f
-      @cost_known = !history.cost_usd.nil?
-      @cost_reported = history.cost_source&.name == :provider_reported
-      @totals = { input_tokens: history.input_tokens.to_i, output_tokens: history.output_tokens.to_i,
-                  cached_tokens: history.cached_tokens.to_i, thinking_tokens: history.thinking_tokens.to_i }
+      @estimated_cost = history.estimated_cost_usd
+      @billed_cost = history.billed_cost_usd
+      @cost = @billed_cost || @estimated_cost
+      @totals = { input_tokens: history.input_tokens, output_tokens: history.output_tokens,
+                  cached_tokens: history.cached_tokens, thinking_tokens: history.thinking_tokens, cache_write_tokens: history.cache_write_tokens }
       @started_at = @clock.call - elapsed(history.messages)
+      raise AccountingError, "cannot enforce cost_limit without a billed or estimated total for the prior session" if max_cost && @cost.nil?
     end
 
     # A turn whose calls did not all get a result cannot go back to a provider:
@@ -355,7 +354,7 @@ module Miniswen
     def limit_reached
       return :step_limit if max_steps.positive? && @steps >= max_steps
       return :time_limit if out_of_time?
-      return :cost_limit if max_cost && @cost_known && @cost >= max_cost
+      return :cost_limit if max_cost && @cost && @cost >= max_cost
 
       nil
     end
@@ -367,7 +366,7 @@ module Miniswen
     def next_actions
       response = complete(@messages)
       @steps += 1
-      @totals.each_key { @totals[it] += response[it].to_i }
+      @totals.each_key { @totals[it] = @totals[it] && response[it] && @totals[it] + response[it] }
       track_cost(response)
 
       entry = { role: "assistant", timestamp: Time.now.utc.iso8601, content: response[:content].to_s,
@@ -406,18 +405,15 @@ module Miniswen
     # An unpriced completion under a cost ceiling is fatal on the spot: only failing fast stops
     # the spend. Without a ceiling, unknown cost is just a fact to report.
     def track_cost(response)
-      cost = response[:cost_usd]
-      if cost.nil?
-        if @max_cost
-          raise AccountingError,
-                "#{@model} returned an unpriced completion; cost_limit cannot be enforced"
-        end
-
-        @cost_known = false
-      else
-        @cost += cost
+      billed_cost_usd = response[:billed_cost_usd]
+      estimated_cost_usd = response[:estimated_cost_usd]
+      cost = billed_cost_usd || estimated_cost_usd
+      @estimated_cost = @estimated_cost && estimated_cost_usd && @estimated_cost + estimated_cost_usd
+      @billed_cost = @billed_cost && billed_cost_usd && @billed_cost + billed_cost_usd
+      @cost = @cost && cost && @cost + cost
+      if max_cost && cost.nil?
+        raise AccountingError, "#{@model} returned an unpriced completion; cost_limit cannot be enforced"
       end
-      @cost_reported = true if response[:reported]
     end
 
     def actions_error(tool_calls)
@@ -452,11 +448,11 @@ module Miniswen
 
     def metrics_from(response)
       {
-        prompt_tokens: response[:input_tokens].to_i,
-        completion_tokens: response[:output_tokens].to_i,
-        cached_tokens: response[:cached_tokens].to_i,
+        prompt_tokens: response[:input_tokens],
+        completion_tokens: response[:output_tokens],
+        cached_tokens: response[:cached_tokens],
         thinking_tokens: response[:thinking_tokens].to_i,
-        cost_usd: response[:cost_usd]
+        estimated_cost_usd: response[:estimated_cost_usd], billed_cost_usd: response[:billed_cost_usd], cache_write_tokens: response[:cache_write_tokens]
       }
     end
 
@@ -515,7 +511,8 @@ module Miniswen
     def finish(status, submission: nil)
       Result.new(
         status: status, submission: submission, messages: @messages, steps: @steps,
-        cost_source: cost_source, cost_usd: @cost_known ? @cost : nil, error: nil, cache_id:, **@totals
+        error: nil, cache_id:,
+        estimated_cost_source:, estimated_cost_usd: @estimated_cost, billed_cost_usd: @billed_cost, **@totals
       )
     end
 
@@ -557,22 +554,17 @@ module Miniswen
       [ info&.max_output_tokens, max_output_tokens ].compact.min unless max_output_tokens.zero?
     end
 
-    def cost_source
+    def estimated_cost_source
       if local?
-        return CostSource.new(name: :local_provider, model: @model,
-                              priced_as: "#{@provider || info&.provider}/#{@id} ($0.00, local)",
-                              registry: nil)
-      end
-      if @cost_reported
-        return CostSource.new(name: :provider_reported, model: @model,
-                              priced_as: "#{@provider || info&.provider}/#{@id} (as billed, else the registry price)",
-                              registry: Miniswen.registry_revision)
+        return EstimatedCostSource.new(name: :local_provider, model: @model,
+                                       priced_as: "#{@provider || info&.provider}/#{@id} ($0.00, local)",
+                                       registry: nil)
       end
       return nil unless info
 
-      CostSource.new(name: :model_registry, model: @model,
-                     priced_as: "#{info.provider}/#{info.id}",
-                     registry: Miniswen.registry_revision)
+      EstimatedCostSource.new(name: :model_registry, model: @model,
+                              priced_as: "#{info.provider}/#{info.id}",
+                              registry: Miniswen.registry_revision)
     end
 
     def resolved
@@ -615,6 +607,13 @@ module Miniswen
       raise InfrastructureError, "miniswen: #{@model} returned an empty completion" if response.nil?
 
       tokens = response.tokens
+      if local?
+        estimated_cost_usd = 0.0
+      elsif info && tokens.input && tokens.output
+        # OpenRouter's catalog price may already include a promotion. RubyLLM doesn't
+        # expose the discount, so the estimate can be below the regular price.
+        estimated_cost_usd = response.cost(model: info).total
+      end
       {
         content: response.content.to_s,
         thinking: response.thinking&.text,
@@ -626,19 +625,20 @@ module Miniswen
         refused: response.content_filtered?,
         # ruby_llm's input_tokens is the cache-miss remainder only; the
         # convention counts the whole prompt, cached and cache-write included.
-        input_tokens: tokens.input.to_i + tokens.cache_read.to_i + tokens.cache_write.to_i,
-        output_tokens: tokens.output.to_i,
-        cached_tokens: tokens.cache_read.to_i,
-        thinking_tokens: tokens.thinking.to_i,
-        cost_usd: price(response),
-        reported: !tokens.reported_cost.nil?,
+        input_tokens: (tokens.input + tokens.cache_read.to_i + tokens.cache_write.to_i if tokens.input),
+        output_tokens: tokens.output,
+        cached_tokens: (tokens.cache_read.to_i if tokens.input),
+        cache_write_tokens: tokens.cache_write,
+        thinking_tokens: tokens.thinking,
+        estimated_cost_usd:,
+        billed_cost_usd: tokens.reported_cost,
         provider: response.raw&.body&.dig("provider")
       }
     end
 
     def tool_calls_from(response)
       Array(response.tool_calls&.values).map do |call|
-        entry = { id: call.id, name: call.name, arguments: normalize_arguments(call.arguments) }
+        entry = { id: call.provider_call_id, name: call.name, arguments: call.malformed_arguments || normalize_arguments(call.arguments) }
         entry[:thought_signature] = call.thought_signature if call.thought_signature
         entry
       end
@@ -665,12 +665,6 @@ module Miniswen
       RubyLLM.models.find(@id, provider: @provider)
     rescue RubyLLM::ModelNotFoundError
       nil
-    end
-
-    def price(response)
-      return 0.0 if local? || (response.tokens.to_h.empty? && response.tokens.reported_cost.nil?)
-
-      info ? info.cost_for(response.tokens).total : response.tokens.reported_cost
     end
   end
 end

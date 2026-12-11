@@ -51,50 +51,42 @@ module Lemans
       end
     end
 
-    CostSource = Data.define(:name, :model, :priced_as, :registry) do
-      # Build a cost source record from a possibly partial Hash
-      def self.build(**source)
-        new(**self.members.to_h { [ it, nil ] }, **source)
-      end
-    end
+    Usage = Data.define(:input_tokens, :output_tokens, :cached_tokens, :steps, :estimated_cost_usd, :billed_cost_usd) do
+      def as_json(**) = to_h
 
-    Usage = Data.define(
-      :input_tokens, :output_tokens,
-      :cached_tokens, :steps,
-      :cost_usd, :cost_source
-    ) do
-      def as_json(**) = to_h.merge(cost_source: cost_source&.to_h).compact
-
-      # A multistep trial's totals; an unknown step cost makes the sum unknown.
+      # A multistep trial's totals; an unknown count or cost in any step makes the sum unknown.
       def +(other)
         self.class.new(
-          input_tokens: input_tokens + other.input_tokens,
-          output_tokens: output_tokens + other.output_tokens,
-          cached_tokens: cached_tokens + other.cached_tokens,
-          steps: steps + other.steps,
-          cost_usd: cost_usd && other.cost_usd && cost_usd + other.cost_usd,
-          cost_source: other.cost_source || cost_source
+          input_tokens: sum(input_tokens, other&.input_tokens),
+          output_tokens: sum(output_tokens, other&.output_tokens),
+          cached_tokens: sum(cached_tokens, other&.cached_tokens),
+          steps: sum(steps, other&.steps),
+          estimated_cost_usd: sum(estimated_cost_usd, other&.estimated_cost_usd),
+          billed_cost_usd: sum(billed_cost_usd, other&.billed_cost_usd)
         )
       end
-    end
 
-    def Usage.zero
-      new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, cost_usd: 0.0, cost_source: nil)
-    end
-
-    def Usage.from_json(data)
-      # Older files carry a partial cost_source (just the name).
-      if (source = data[:cost_source])
-        cost_source = CostSource.build(**source)
+      private def sum(left, right)
+        left + right if left && right
       end
-      new(
-        input_tokens: data[:input_tokens],
-        output_tokens: data[:output_tokens],
-        cached_tokens: data[:cached_tokens],
-        steps: data[:steps],
-        cost_usd: data[:cost_usd],
-        cost_source:
-      )
+
+      def self.unknown = new(**members.to_h { [ it, nil ] })
+
+      def self.zero
+        new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, estimated_cost_usd: 0.0, billed_cost_usd: 0.0)
+      end
+
+      def self.from_json(data)
+        new(
+          input_tokens: data[:input_tokens],
+          output_tokens: data[:output_tokens],
+          cached_tokens: data[:cached_tokens],
+          steps: data[:steps],
+          # Fallback for 1.x files (they had only cost_usd: as billed when the provider said, else the registry price)
+          estimated_cost_usd: data.fetch(:estimated_cost_usd) { data[:cost_usd] },
+          billed_cost_usd: data[:billed_cost_usd]
+        )
+      end
     end
 
     class Phase # :nodoc:
@@ -143,11 +135,11 @@ module Lemans
     end
 
     Step = Data.define(:outcome, :usage, :duration) do
-      def as_json(**) = { outcome: outcome.as_json, usage: usage&.as_json, duration: }.compact
+      def as_json(**) = { outcome: outcome.as_json, usage: usage.as_json, duration: }.compact
 
       def self.from_json(data)
         new(outcome: Outcome.from_json(data[:outcome]),
-            usage: data[:usage] && Usage.from_json(data[:usage]),
+            usage: Usage.from_json(data[:usage] || {}),
             duration: data[:duration])
       end
     end
@@ -182,6 +174,7 @@ module Lemans
 
       @id = id || "#{task}__#{SecureRandom.alphanumeric(7)}"
       @outcome = Outcome.new(:pending)
+      @usage = Usage.zero
     end
 
     def phase_started(name, started_at = nil)
@@ -217,7 +210,7 @@ module Lemans
 
     def completed!(outcome, usage = nil, duration: nil)
       @outcome = outcome.is_a?(Outcome) ? outcome : Outcome.new(outcome)
-      @usage = usage
+      @usage = Usage.zero + usage
       @duration = duration if duration
       self
     end
@@ -225,7 +218,7 @@ module Lemans
     def step_completed!(outcome, usage = nil, duration: nil)
       outcome = outcome.is_a?(Outcome) ? outcome : Outcome.new(outcome)
       @steps ||= []
-      steps << Step.new(outcome:, usage:, duration:)
+      steps << Step.new(outcome:, usage: Usage.zero + usage, duration:)
       # aggregate right away (so we don't lose data on failure)
       completed!(outcome, aggregate_usage)
     end
@@ -237,11 +230,12 @@ module Lemans
       self
     end
 
-    def failed!(reason, detail)
+    def failed!(reason, detail, usage: nil)
       # do not override already stored error
       # (in case we have rescue cascades)
       return self if outcome.invalid? && !outcome.pending?
 
+      @usage = aggregate_usage + usage if usage
       @outcome = Outcome.new(reason, detail)
       @reward = nil
       @credit = nil
@@ -291,7 +285,7 @@ module Lemans
       self
     end
 
-    private def aggregate_usage = steps.filter_map(&:usage).reduce(:+)
+    private def aggregate_usage = steps.to_a.map(&:usage).reduce(Usage.zero, :+)
 
     def as_json(**)
       {
@@ -301,7 +295,7 @@ module Lemans
         lemans_version: VERSION,
         tags:, metadata:, phases: phases.map(&:as_json),
         steps: steps&.map(&:as_json), total_steps:,
-        reward:, credit:, features:, outcome: outcome.as_json, usage: usage&.as_json, duration:,
+        reward:, credit:, features:, outcome: outcome.as_json, usage: usage.as_json, duration:,
         started_at: started_at&.iso8601,
         finished_at: finished_at&.iso8601
       }.compact
@@ -329,7 +323,7 @@ module Lemans
         if data[:outcome]
           result.completed!(
             Outcome.from_json(data[:outcome]),
-            data[:usage] && Usage.from_json(data[:usage]),
+            Usage.from_json(data[:usage] || {}),
             # The recorded duration wins over the one derived from phases:
             # older writers timed a slightly wider span.
             duration: data[:duration] || data[:duration_sec]

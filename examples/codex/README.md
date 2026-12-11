@@ -1,5 +1,8 @@
 # Codex agent
 
+> [!NOTE]
+> This example works only with lemans 1.6.0. It is not yet updated for the 2.0 agent API.
+
 A Lemans extension that runs the Codex CLI using your ChatGPT subscription. It saves an ATIF trajectory for lemans-viewer and a native session checkpoint for recovery.
 
 ## Run

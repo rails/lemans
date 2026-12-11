@@ -72,6 +72,8 @@ class MiniswenTrajectoryTest < Minitest::Test
     assert_equal "test", turn["model_name"]
     assert_equal 1, turn["llm_call_count"]
     assert_equal 100, turn.dig("metrics", "prompt_tokens")
+    assert_in_delta 0.01, turn.dig("metrics", "cost_usd")
+    assert_in_delta 0.01, trajectory.dig("final_metrics", "total_cost_usd")
     # Cached tokens nest where the provider payload puts them.
     assert_equal 5, turn.dig("metrics", "extra", "prompt_tokens_details", "cached_tokens")
     # total_steps counts model turns, and the steps array now agrees.
@@ -118,7 +120,7 @@ class MiniswenTrajectoryTest < Minitest::Test
     result = Miniswen::Agent::Result.from_h(
       status: "format_error", submission: nil, steps: 0,
       messages: [ { role: "tool", tool_call_id: "call_1", content: "{}" } ],
-      cost_source: nil, input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cost_usd: 0.0
+      estimated_cost_source: nil, input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, estimated_cost_usd: 0.0
     )
 
     trajectory = as_json(trajectory_for(result))

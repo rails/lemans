@@ -5,7 +5,7 @@ require "csv"
 
 class CLIReportTest < Minitest::Test
   def store_result(store, trial:, task: "hello-world", agent: "miniswen", reward: 1.0, credit: reward,
-                   outcome: :completed, detail: nil, cost: 0.0001, tags: [],
+                   outcome: :completed, detail: nil, cost: 0.0001, billed_cost_usd: nil, tags: [],
                    model: "openrouter/deepseek/deepseek-v4-flash", metadata: {},
                    tokens: { input_tokens: 900, output_tokens: 100 }, duration: 10, steps: 2)
     result = Lemans::Result.new(task:, agent:, model:, id: trial)
@@ -15,7 +15,7 @@ class CLIReportTest < Minitest::Test
     result.phase_started(:agent, started)
     result.phase_finished(:agent, started + duration)
 
-    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, cost_usd: cost, cost_source: nil, **tokens)
+    usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, estimated_cost_usd: cost, billed_cost_usd:, **tokens)
     result.completed!(Lemans::Result::Outcome.new(outcome, detail), usage)
     result.graded!(reward, credit:) unless reward.nil?
     store.save(result)
@@ -64,6 +64,21 @@ class CLIReportTest < Minitest::Test
       assert_equal "-", invalid[rows.first.index("credit")]
       assert_equal "-", invalid[rows.first.index("tokens")]
       assert_includes report.summary_lines.join("\n"), "3 trials: 2 scored, 1 invalid, 1 solved (50%) · credit 0.70"
+    end
+  end
+
+  def test_the_cost_is_the_billed_charge_else_the_estimate
+    Dir.mktmpdir do |runs_dir|
+      store = Lemans::Stores::FS.new(runs_dir)
+      store_result(store, trial: "hello-world__bil", cost: 0.5, billed_cost_usd: 0.0)
+      store_result(store, trial: "hello-world__est", cost: 0.5)
+      store_result(store, trial: "hello-world__unk", cost: nil, tokens: { input_tokens: nil, output_tokens: 10 })
+      rows = Lemans::CLI::Report.load(store).rows.to_h { [ it[:trial], it ] }
+
+      assert_in_delta 0.0, rows.fetch("hello-world__bil")[:cost_usd]
+      assert_in_delta 0.5, rows.fetch("hello-world__est")[:cost_usd]
+      assert_nil rows.fetch("hello-world__unk")[:cost_usd]
+      assert_nil rows.fetch("hello-world__unk")[:tokens]
     end
   end
 

@@ -26,7 +26,7 @@ class MiniswenInstalledTest < Minitest::Test
   # A genuine remote payload: what the sandboxed CLI would leave behind
   # after a scripted run.
   def remote_result_json
-    stub_llm(SUBMIT)
+    stub_llm(SUBMIT, reported_cost: 0.0)
     loop_agent = Miniswen::Agent.new(model: "test", environment: FakeEnv.new)
     JSON.generate(loop_agent.run("task").to_h)
   end
@@ -51,8 +51,9 @@ class MiniswenInstalledTest < Minitest::Test
 
     assert_predicate response.outcome, :completed?
     assert_predicate response.outcome, :scored?
-    assert_in_delta 0.01, response.usage.cost_usd
-    assert_equal :model_registry, response.usage.cost_source.name
+    assert_in_delta 0.01, response.usage.estimated_cost_usd
+    assert_equal 0.0, response.usage.as_json.fetch(:billed_cost_usd)
+    assert_equal "model_registry", JSON.parse(response.raw_result).dig("estimated_cost_source", "name")
 
     command = shell.commands.last
 
