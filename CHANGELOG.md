@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- Breaking: `cost_usd` is split into `estimated_cost_usd` (published API rates) and `billed_cost_usd` (what the provider charged, when it says) in `result.json`, `Lemans::Result::Usage` and `Miniswen::Agent::Result`. `cost_source` is gone from the first two. Old `result.json` files still load.
+- Breaking: custom agents must pass `outcome:` and `usage:` to `Lemans::Agent::Response`, for errors too.
+- Breaking(miniswen): `cost_source` is now `estimated_cost_source`.
+- `lemans report` and `cost_limit` use the billed cost, falling back to the estimate.
+- Unknown token counts and costs stay unknown instead of becoming 0.
+- Failed trials record what the agent spent (unknown if it died without reporting).
+- An agent that crashes unexpectedly still leaves its patch.
+- Miniswen: a model without a published price fails the trial only if `cost_limit` is set.
+- Miniswen: record cache-write tokens.
+
 ## [1.6.0] - 2026-11-03
 
 - Miniswen: upgrade ruby_llm to 2.1.1 (use its new built-in caching, finish reasons and reasoning replay, keep the ~10 min retry window, honor `RUBYLLM_DEBUG`, allow JSON 3).

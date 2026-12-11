@@ -39,11 +39,9 @@ module Lemans
             outcome: result.status,
             scored: result.scored?,
             detail: result.detail,
-            cost_usd: usage&.cost_usd,
-            steps: usage&.steps,
-            # Tokens the model actually consumed and produced; cache reads stay
-            # out, matching how providers meter a run.
-            tokens: usage && (usage.input_tokens.to_i + usage.output_tokens.to_i),
+            cost_usd: usage.billed_cost_usd || usage.estimated_cost_usd,
+            steps: usage.steps,
+            tokens: (usage.input_tokens + usage.output_tokens if usage.input_tokens && usage.output_tokens),
             duration: result.duration,
             started_at: result.started_at&.iso8601,
             trial: result.id,

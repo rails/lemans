@@ -26,6 +26,18 @@ class AgentsTest < Minitest::Test
     assert_instance_of Lemans::Agents::Oracle, Lemans::Agents.build("oracle", profile: config)
   end
 
+  def test_response_requires_outcome_and_usage
+    response = Lemans::Agent::Response
+    outcome = Lemans::Result::Outcome.new(:completed)
+    usage = Lemans::Result::Usage.zero
+
+    assert_raises(ArgumentError) { response.new(usage:) }
+    assert_raises(ArgumentError) { response.new(outcome:) }
+    assert_raises(ArgumentError) { response.new(outcome: nil, usage:) }
+    assert_raises(ArgumentError) { response.new(outcome: :completed, usage:) }
+    assert_raises(ArgumentError) { response.new(outcome:, usage: nil) }
+  end
+
   def test_override_builtin
     config = Lemans::Config::Agent.new("oracle", "some/model")
     Lemans::Agents.register("oracle", TestAgent)

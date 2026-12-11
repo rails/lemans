@@ -64,7 +64,7 @@ class TrialTest < Minitest::Test
       assert_equal :completed, result.status
       assert_predicate result, :scored?
       assert_in_delta 1.0, result.reward
-      assert_in_delta 0.0, result.usage.cost_usd
+      assert_in_delta 0.0, result.usage.estimated_cost_usd
       assert_equal "oracle", result.agent
       assert_operator result.duration, :>=, 0
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)
@@ -165,6 +165,8 @@ class TrialTest < Minitest::Test
     assert_equal :environment_error, result.status
     assert_predicate result, :invalid?
     assert_nil result.reward
+    # The agent never ran, so it is known to have spent nothing
+    assert_equal Lemans::Result::Usage.zero, result.usage
   end
 
   def test_a_solution_that_fails_is_an_agent_error_and_the_sandbox_still_stops
@@ -184,6 +186,76 @@ class TrialTest < Minitest::Test
     assert_includes store.files.keys, "agent.patch"
   end
 
+  def test_a_failed_run_keeps_the_usage_its_agent_reported
+    spent = Lemans::Result::Usage.new(input_tokens: 1000, output_tokens: 50, cached_tokens: 0, steps: 4,
+                                      estimated_cost_usd: 1.25, billed_cost_usd: nil)
+    agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+    response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:agent_error), usage: spent, error: "interrupted")
+    result = agent.stub(:run, response) { build_trial(sandbox, agent:).run }
+
+    assert_equal :agent_error, result.status
+    assert_equal spent, result.usage
+  end
+
+  def test_an_agent_that_never_answers_leaves_its_usage_unknown
+    {
+      Lemans::InfrastructureError => :agent_error,
+      Miniswen::AccountingError => :accounting_error,
+      RuntimeError => :harness_crash
+    }.each do |error, status|
+      agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+      agent.define_singleton_method(:run) { |*, **| raise error, "gone" }
+      store = TestStore.new
+      result = build_trial(sandbox, agent:, store:).run
+
+      assert_equal status, result.status
+      assert_equal [ nil ], result.usage.to_h.values.uniq, error.name
+      assert_includes store.files.keys, "agent.patch", error.name
+    end
+  end
+
+  def test_a_failure_after_the_agent_answered_keeps_its_usage
+    spent = Lemans::Result::Usage.zero.with(input_tokens: 100, steps: 1)
+    response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: spent)
+
+    with_multistep_task do |multistep|
+      [ load_task, multistep ].each do |task|
+        agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+        result = agent.stub(:run, response) { Lemans::Trial.new(task, agent:, environment: sandbox(fails: /test\.sh/)).run }
+
+        assert_equal :verifier_error, result.status
+        assert_equal spent, result.usage
+      end
+    end
+  end
+
+  def test_a_failed_step_counts_on_top_of_the_settled_ones
+    with_multistep_task do |task|
+      first = Lemans::Result::Usage.zero.with(input_tokens: 100, steps: 1, estimated_cost_usd: 0.5)
+      failed = first.with(input_tokens: 40, estimated_cost_usd: 0.25)
+      run = lambda do |last|
+        replies = [ Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: first), last ]
+        agent = Lemans::Agents::Nop.new(profile: load_config.agent)
+        agent.define_singleton_method(:run) { |*, **| replies.shift || raise(Lemans::InfrastructureError, "gone") }
+        Lemans::Trial.new(task, agent:, environment: sandbox).run
+      end
+
+      reported = run.(Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:agent_error), usage: failed, error: "interrupted"))
+      assert_equal :agent_error, reported.status
+      assert_equal [ first ], reported.steps.map(&:usage)
+      assert_equal first + failed, reported.usage
+
+      # A restart carries the settled step alone: the failed attempt stays with its run
+      source = Lemans::Result.from_json(JSON.parse(JSON.generate(reported.as_json), symbolize_names: true))
+      assert_equal first + failed, source.usage
+      assert_equal first, Lemans::Result.from_task(task, model: "m", agent: "nop").restart!(source, step: 2).usage
+
+      silent = run.(nil)
+      assert_equal [ first ], silent.steps.map(&:usage)
+      assert_equal [ nil ], silent.usage.to_h.values.uniq
+    end
+  end
+
   def test_a_run_that_outspends_its_price_list_still_leaves_its_patch
     agent = Lemans::Agents::Nop.new(profile: load_config.agent)
     agent.define_singleton_method(:run) do |_task, _environment, **|
@@ -195,6 +267,21 @@ class TrialTest < Minitest::Test
 
     assert_equal :accounting_error, result.status
     assert_includes store.files.keys, "agent.patch"
+  end
+
+  def test_the_cost_limit_uses_billed_cost_and_labels_an_estimate
+    task = load_task
+    task.config.agent.cost_limit = 1.0
+    agent = Lemans::Agents::Nop.new(profile: task.config.agent)
+    run = lambda do |billed|
+      usage = Lemans::Result::Usage.zero.with(estimated_cost_usd: 2.0, billed_cost_usd: billed)
+      response = Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage:)
+      agent.stub(:run, response) { Lemans::Trial.new(task, agent:, environment: sandbox).run }
+    end
+
+    assert_equal "spent $1.5000 against a $1.0000 limit", run.call(1.5).detail
+    assert_equal "estimated spent $2.0000 against a $1.0000 limit", run.call(nil).detail
+    assert_equal :completed, run.call(0.0).status
   end
 
   def test_a_sandbox_that_dies_while_verifying_is_a_verifier_error
@@ -275,15 +362,16 @@ class TrialTest < Minitest::Test
     end.new
     agent = Lemans::Agents::Nop.new(profile: load_config.agent)
     agent.define_singleton_method(:run) do |_task, _environment, **|
-      Lemans::Agent::Response.new(error: "the model went away", trajectory:, raw_result: '{"status":"error"}',
+      Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:environment_error), usage: Lemans::Result::Usage.zero,
+                                  error: "executor disconnected", trajectory:, raw_result: '{"status":"error"}',
                                   artifacts: { "session.jsonl" => "{}\n" })
     end
 
     store = TestStore.new
     result = Lemans::Trial.new(load_task, agent:, environment: sandbox, store:).run
 
-    assert_equal :agent_error, result.status
-    assert_equal "the model went away", result.detail
+    assert_equal :environment_error, result.status
+    assert_equal "executor disconnected", result.detail
     assert_equal result.id, trajectory.session_id
     assert_includes store.files.keys, "trajectory.json"
     assert_includes store.files.keys, "agent.patch"

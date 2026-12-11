@@ -87,16 +87,7 @@ module Lemans
           history = restart_artifact("agent.result.json") if mode == :recover
           response =
             phase(:agent, started_at: (@recovered_since if mode == :recover)) do
-              agent.run(step_task, environment, history:)
-            rescue InfrastructureError, ::Miniswen::InfrastructureError => e
-              # Mark the failure here, where the agent phase is still known
-              result.failed!(:agent_error, e.message)
-              collect_patch!
-              raise
-            rescue ::Miniswen::AccountingError
-              # Classified by the outer rescue; the work is still on disk
-              collect_patch!
-              raise
+              run_agent(step_task, history:)
             end
 
           # Whatever the agent brought back is evidence, a failed run's included
@@ -105,7 +96,7 @@ module Lemans
           response.artifacts.each { |path, contents| store&.save_artifact(result, contents, path: with_step_index(path)) }
 
           if response.error?
-            result.failed!(:agent_error, response.error)
+            result.failed!(response.outcome.status, response.error, usage: response.usage)
             collect_patch!
             return result
           end
@@ -152,8 +143,6 @@ module Lemans
       result
     rescue VerifierError => e
       result.failed!(:verifier_error, e.message)
-    rescue ::Miniswen::AccountingError => e
-      result.failed!(:accounting_error, e.message)
     rescue InfrastructureError, ::Miniswen::InfrastructureError => e
       result.failed!(:environment_error, e.message)
     rescue ConfigError
@@ -161,12 +150,26 @@ module Lemans
       raise
     rescue StandardError => e
       # A harness bug must leave evidence.
-      result.failed!(:harness_crash, [ "#{e.class}: #{e.message}", *Array(e.backtrace).first(5) ].join("\n"))
+      result.failed!(:harness_crash, crash_detail(e))
     ensure
       environment&.stop
     end
 
     private
+
+    def run_agent(task, history:)
+      agent.run(task, environment, history:)
+    rescue ConfigError
+      raise
+    rescue InfrastructureError, ::Miniswen::InfrastructureError => e
+      Agent::Response.failed(:agent_error, e.message)
+    rescue ::Miniswen::AccountingError => e
+      Agent::Response.failed(:accounting_error, e.message)
+    rescue StandardError => e
+      Agent::Response.failed(:harness_crash, crash_detail(e))
+    end
+
+    def crash_detail(error) = [ "#{error.class}: #{error.message}", *Array(error.backtrace).first(5) ].join("\n")
 
     def collect_patch!
       patch.collect!(result, store, path: with_step_index("agent.patch")) if store
@@ -269,13 +272,13 @@ module Lemans
 
     def check_cost_limit!
       limit = config.agent.cost_limit
-      cost = result.usage&.cost_usd
+      usage = result.usage
+      cost = usage.billed_cost_usd || usage.estimated_cost_usd
       return unless limit && cost && result.scored? && cost > limit
 
-      result.completed!(
-        Result::Outcome.new(:cost_ceiling_reached, format("spent $%<cost>.4f against a $%<limit>.4f limit", cost:, limit:)),
-        result.usage
-      )
+      detail = format("spent $%<cost>.4f against a $%<limit>.4f limit", cost:, limit:)
+      detail = "estimated #{detail}" if usage.billed_cost_usd.nil?
+      result.completed!(Result::Outcome.new(:cost_ceiling_reached, detail), usage)
     end
 
     def phase(name, started_at: nil)
