@@ -158,6 +158,12 @@ class MiniswenCLITest < Minitest::Test
     assert_equal %w[index.rubygems.org rubygems.org], cli.instance_variable_get(:@allowed_hosts)
   end
 
+  def test_jail_cannot_be_overridden_by_docker
+    error = assert_raises(RuntimeError) { parse("--jail", "--docker=c", "-m", "test", "-p", "task") }
+
+    assert_equal "--docker and --jail are mutually exclusive", error.message
+  end
+
   def test_write_atif_produces_a_trajectory_document
     Dir.mktmpdir do |dir|
       path = File.join(dir, "trajectory.json")
