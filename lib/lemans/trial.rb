@@ -156,7 +156,9 @@ module Lemans
     private
 
     def run_agent(task, history:)
-      agent.run(task, environment, history:)
+      agent.run(task, environment, history:) do |log|
+        store&.save_artifact(result, log, path: with_step_index("agent.log"))
+      end
     rescue ConfigError
       raise
     rescue InfrastructureError, ::Miniswen::InfrastructureError => e
@@ -206,7 +208,7 @@ module Lemans
     # a step it grades again: the patch is collected anew.
     def restart!
       result.restart!(restart_from, step: restart_step, mode: restart_mode)
-      carried = restart_mode == :reverify ? %w[trajectory.json agent.result.json].map { restart_path(it) } : []
+      carried = restart_mode == :reverify ? %w[trajectory.json agent.result.json agent.log].map { restart_path(it) } : []
 
       store.artifacts(restart_from).each do |path|
         next unless path[%r{\.(\d+)(?:\.[^./]+)?\z}, 1].to_i.between?(1, restart_step - 1) || carried.include?(path)

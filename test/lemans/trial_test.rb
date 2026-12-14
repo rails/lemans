@@ -443,7 +443,8 @@ class TrialTest < Minitest::Test
   def recording_agent
     agent = Lemans::Agents::Nop.new(profile: load_config.agent)
     agent.define_singleton_method(:histories) { @histories ||= [] }
-    agent.define_singleton_method(:run) do |_task, _environment, history: nil|
+    agent.define_singleton_method(:run) do |_task, _environment, history: nil, &save_log|
+      save_log&.call(StringIO.new("new CLI invocation"))
       histories << history
       Lemans::Agent::Response.new(outcome: Lemans::Result::Outcome.new(:completed), usage: Lemans::Result::Usage.zero)
     end
@@ -513,7 +514,7 @@ class TrialTest < Minitest::Test
         store = Lemans::Stores::FS.new(dir)
         source = source_run(task, store, steps: 1, outcome: [ :completed ], reward: 0.0,
                                          phases: [ [ :environment_setup, 0, 10 ], [ :"agent.1", 10, 100 ], [ :"verifier.1", 100, 110 ] ],
-                                         artifacts: { "agent.1.patch" => "step one\n", "trajectory.1.json" => "{}", "checks.1.txt" => "old" })
+                                         artifacts: { "agent.1.patch" => "step one\n", "trajectory.1.json" => "{}", "agent.1.log" => "original CLI invocation", "checks.1.txt" => "old" })
         agent = recording_agent
         env = sandbox
         result = Lemans::Trial.new(task, agent:, environment: env, store:, restart_from: source, restart_mode: :reverify).run
@@ -527,6 +528,8 @@ class TrialTest < Minitest::Test
         # The agent's evidence came along; the grading's was produced anew.
         assert_equal "{}", store.read_artifact(result, "trajectory.1.json")
         assert_equal "ran", store.read_artifact(result, "checks.1.txt")
+        assert_equal "original CLI invocation", store.read_artifact(result, "agent.1.log")
+        assert_equal "new CLI invocation", store.read_artifact(result, "agent.2.log")
         refute_equal "step one\n", store.read_artifact(result, "agent.1.patch")
       end
     end
