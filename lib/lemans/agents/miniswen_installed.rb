@@ -43,10 +43,11 @@ module Lemans
 
       # An in-sandbox run self-reports: everything but the verifier's reward
       # comes from a file the sandbox wrote.
-      def obtain_result(task, environment, history)
+      def obtain_result(task, environment, history, &log_collector)
         upload_history(environment, history) if history
         command = "rm -f #{RESULTS_PATH} && #{command_for(task, history:)}"
         run = environment.exec(command, timeout: outer_timeout, env: provider_env(environment))
+        run.open_output(&log_collector)
 
         result = begin
           Tempfile.create(%w[miniswen .result.json]) do |file|
@@ -88,7 +89,7 @@ module Lemans
       end
 
       def command_for(task, history: nil)
-        argv = [ "miniswen", "_#{::Miniswen::VERSION}_", "-q", "--no-refresh-registry", "--jail",
+        argv = [ "miniswen", "_#{::Miniswen::VERSION}_", "--no-refresh-registry", "--jail",
                 "-m", model.to_s,
                 *(history ? [ "--continue-from", HISTORY_PATH ] : [ "-p", task.instruction ]),
                 "--results-path", RESULTS_PATH,
