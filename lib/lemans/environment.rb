@@ -5,12 +5,6 @@ module Lemans
   # makes a second backend a day of work instead of a subsystem. The
   # name-to-class registry lives on the Environments module.
   class Environment
-    # Backends interleave a command's streams before we ever see them, so one
-    # output field is the honest shape.
-    ExecResult = Data.define(:command, :exit_code, :output, :duration) do
-      def success? = exit_code.zero?
-    end
-
     DEFAULT_TIMEOUT = 60
 
     attr_reader :image, :resources, :network, :env, :labels, :build_timeout, :ttl
@@ -51,7 +45,7 @@ module Lemans
       result = exec(command, **)
       return result if result.success?
 
-      raise InfrastructureError, "#{command} exited #{result.exit_code}: #{result.output.to_s[0, 2000]}"
+      raise InfrastructureError, "#{command} exited #{result.exit_code}: #{result.output(limit: 2000)}"
     end
   end
 end

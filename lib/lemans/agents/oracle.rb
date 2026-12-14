@@ -28,7 +28,7 @@ module Lemans
         unless outcome.success?
           raise InfrastructureError,
                 "#{task.name}: the solution itself failed (exit #{outcome.exit_code}): " \
-                "#{outcome.output.to_s[0, 500]}"
+                "#{outcome.output(limit: 500)}"
         end
 
         Response.new(outcome: Result::Outcome.new(:completed), usage: Result::Usage.zero)
