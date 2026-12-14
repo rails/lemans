@@ -378,6 +378,13 @@ The gem also ships two convenient (and 100% AI-maintained) CLIs:
 
 After checking out the repo, run `bin/setup` to install dependencies, `rake test` to run the tests, and `bin/console` for an interactive prompt.
 
+`miniswen-installed` installs the matching miniswen version from RubyGems directly in the agent's sandbox. To run your local miniswen in the sandboxes instead, build the gem and point `LEMANS_MINISWEN_GEM` at it:
+
+```sh
+gem build miniswen.gemspec --output /tmp/miniswen-dev.gem
+export LEMANS_MINISWEN_GEM=/tmp/miniswen-dev.gem
+```
+
 ## License
 
 The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
