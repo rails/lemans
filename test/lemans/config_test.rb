@@ -215,6 +215,7 @@ class ConfigTest < Minitest::Test
       root.join("environment").mkpath
       root.join("environment/Dockerfile").write("FROM scratch\n")
       root.join("bench.yml").write(<<~YAML)
+        instruction_suffix: Follow the project conventions.
         agent:
           name: miniswen
           model: m
@@ -240,6 +241,8 @@ class ConfigTest < Minitest::Test
 
       assert_same config, light.config
       assert_same config, heavy.config.parent
+      assert_equal "Go.\n\nFollow the project conventions.\n", light.instruction
+      assert_equal light.instruction, heavy.instruction
       assert_in_delta 1800, light.config.agent.timeout
       assert_in_delta 10_800, heavy.config.agent.timeout
       assert_equal 100, heavy.config.agent.step_limit
