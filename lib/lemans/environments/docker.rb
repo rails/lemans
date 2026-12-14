@@ -10,7 +10,6 @@ module Lemans
       DEFAULT_BUILD_TIMEOUT = 600
 
       HOUSEKEEPING_TIMEOUT = 60
-      MAX_OUTPUT_BYTES = 200_000
       EXEC_SLACK = 30
       PROXY_PORT = 3128
 
@@ -41,15 +40,13 @@ module Lemans
 
       def exec(command, timeout: nil, env: {})
         timeout ||= DEFAULT_TIMEOUT
-        started = now
         argv = [ "exec", "--user", "0" ]
         env = proxy_env.merge(env) if network.allowlist?
         env.each { |key, value| argv += [ "--env", "#{key}=#{value}" ] }
         # The in-container timeout is what actually kills the process
         argv += [ container, "timeout", timeout.to_i.to_s, "bash", "-c", command ]
 
-        exit_code, output = capture("docker", *argv, timeout: timeout + EXEC_SLACK)
-        ExecResult.new(command:, exit_code:, output:, duration: (now - started).round(3))
+        capture("docker", *argv, command:, timeout: timeout + EXEC_SLACK)
       end
 
       def upload(local_path, remote_path)
@@ -80,11 +77,11 @@ module Lemans
       def stop
         return if container.nil?
 
-        exit_code, output = capture("docker", "rm", "--force", "--volumes", container, timeout: HOUSEKEEPING_TIMEOUT)
-        if exit_code.zero?
+        result = capture("docker", "rm", "--force", "--volumes", container, timeout: HOUSEKEEPING_TIMEOUT)
+        if result.success?
           @container = nil
         else
-          warn "lemans: container #{container} may still be running — remove failed: #{output.strip}"
+          warn "lemans: container #{container} may still be running — remove failed: #{result.output.strip}"
         end
       rescue StandardError => e
         warn "lemans: container #{container} may still be running — remove failed: #{e.class}: #{e.message}"
@@ -103,8 +100,8 @@ module Lemans
 
       # The tag is the content digest, so an existing image is the identical thing
       def build_image!(spec)
-        exists, = capture("docker", "image", "inspect", spec.name, timeout: HOUSEKEEPING_TIMEOUT)
-        return if exists.zero?
+        inspection = capture("docker", "image", "inspect", spec.name, timeout: HOUSEKEEPING_TIMEOUT)
+        return if inspection.success?
 
         docker!("build", "--tag", spec.name, spec.context_dir.to_s, timeout: build_timeout, on_output: @logger)
       end
@@ -123,8 +120,8 @@ module Lemans
 
       def wait_for_proxy!(attempts: 50)
         attempts.times do
-          _, output = capture("docker", "logs", proxy_name, timeout: HOUSEKEEPING_TIMEOUT)
-          return if output.include?("listening on")
+          result = capture("docker", "logs", proxy_name, timeout: HOUSEKEEPING_TIMEOUT)
+          return if result.output.include?("listening on")
 
           sleep 0.2
         end
@@ -140,8 +137,8 @@ module Lemans
       end
 
       def create_internal_network!
-        exists, = capture("docker", "network", "inspect", internal_network, timeout: HOUSEKEEPING_TIMEOUT)
-        return if exists.zero?
+        inspection = capture("docker", "network", "inspect", internal_network, timeout: HOUSEKEEPING_TIMEOUT)
+        return if inspection.success?
 
         docker!("network", "create", "--internal", *label_args, internal_network)
       end
@@ -176,7 +173,7 @@ module Lemans
       def label_args = labels.flat_map { |key, value| [ "--label", "#{key}=#{value}" ] }
 
       def connected_networks
-        docker!("inspect", "--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}", container).split
+        docker!("inspect", "--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}", container).output.split
       end
 
       def remove
@@ -188,39 +185,39 @@ module Lemans
       end
 
       def docker!(*argv, timeout: HOUSEKEEPING_TIMEOUT, on_output: nil)
-        exit_code, output = capture("docker", *argv, timeout:, on_output:)
-        return output if exit_code.zero?
+        result = capture("docker", *argv, timeout:, on_output:)
+        return result if result.success?
 
-        raise InfrastructureError, "docker #{argv.first(2).join(" ")} exited #{exit_code}: #{output[0, 2000]}"
+        raise InfrastructureError, "docker #{argv.first(2).join(" ")} exited #{result.exit_code}: #{result.output(limit: 2000)}"
       end
 
-      def capture(*argv, timeout:, on_output: nil)
-        Open3.popen2e(*argv) do |stdin, pipe, wait|
-          stdin.close
-          deadline = now + timeout
-          output = +""
-          timed_out = false
+      def capture(*argv, timeout:, command: argv.join(" "), on_output: nil)
+        ExecResult.capture(command) do |output|
+          Open3.popen2e(*argv) do |stdin, pipe, wait|
+            stdin.close
+            deadline = now + timeout
+            timed_out = false
 
-          loop do
-            remaining = deadline - now
-            if remaining <= 0
-              timed_out = true
-              kill(wait.pid)
-              break
+            loop do
+              remaining = deadline - now
+              if remaining <= 0
+                timed_out = true
+                kill(wait.pid)
+                break
+              end
+              next unless pipe.wait_readable(remaining)
+
+              chunk = pipe.read_nonblock(65_536, exception: false)
+              break if chunk.nil?
+              next if chunk == :wait_readable
+
+              on_output&.call(chunk)
+              output.write(chunk)
             end
-            next unless pipe.wait_readable(remaining)
 
-            chunk = pipe.read_nonblock(65_536, exception: false)
-            break if chunk.nil?
-            next if chunk == :wait_readable
-
-            on_output&.call(chunk)
-            output << chunk
-            output = output.byteslice(-MAX_OUTPUT_BYTES..) if output.bytesize > MAX_OUTPUT_BYTES
+            status = wait.value
+            timed_out ? 124 : (status.exitstatus || 1)
           end
-
-          status = wait.value
-          [ timed_out ? 124 : (status.exitstatus || 1), output.force_encoding(Encoding::UTF_8).scrub ]
         end
       rescue Errno::ENOENT
         raise ConfigError, "docker: CLI not found — install Docker or pick another backend"

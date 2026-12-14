@@ -13,6 +13,7 @@
 - `miniswen-installed` always runs the miniswen version bundled with lemans.
 - Miniswen: `--public-network` lets jailed commands use the sandbox network.
 - Miniswen: `--docker` with `--jail` is an error (`--jail` used to be ignored).
+- Docker: command output is no longer cut to the last 200 KB.
 - `instruction_suffix` in `bench.yml` is appended to every task's prompt, e.g. to forbid looking up solutions.
 
 ## [1.6.0] - 2026-11-03
