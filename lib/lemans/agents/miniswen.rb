@@ -96,7 +96,7 @@ module Lemans
         ::Miniswen::Trajectory.from(
           result,
           model: model,
-          agent: { name: name, version: VERSION, extra: agent_extra }
+          agent: { name: name, version: ::Miniswen::VERSION, extra: agent_extra }
         )
       end
 
