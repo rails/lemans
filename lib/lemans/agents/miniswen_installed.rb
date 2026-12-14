@@ -97,6 +97,7 @@ module Lemans
                 "--max-output-tokens", profile.max_output_tokens ]
         argv += [ "--max-cost", profile.cost_limit.to_i ] if profile.cost_limit
         argv += [ "--workdir", task.environment.workdir ]
+        argv << "--public-network" if profile.environment.network.public?
         argv += [ "--allow-hosts", allowed_hosts.join(",") ] if allowed_hosts.any?
         argv.map { Shellwords.escape(it.to_s) }.join(" ")
       end

@@ -49,7 +49,7 @@ module Miniswen
           Environment::Docker.new(@docker_id)
         elsif @jail
           require "miniswen/jail"
-          Jail.new(allowed_hosts: @allowed_hosts).start
+          Jail.new(allowed_hosts: @allowed_hosts, public_network: @public_network).start
         else
           Local.new
         end
@@ -173,6 +173,8 @@ module Miniswen
           @allowed_hosts = v.split(",").map(&:strip).reject(&:empty?)
         end
 
+        opts.on("--public-network", "Let jailed commands use the sandbox network") { @public_network = true }
+
         opts.on("--workdir=DIR", String, "Run commands in DIR instead of the current directory") do |v|
           @workdir = v
         end
@@ -198,6 +200,9 @@ module Miniswen
       end
 
       parser.parse!
+
+      raise "--docker and --jail are mutually exclusive" if @docker_id && @jail
+      raise "--public-network and --allow-hosts are mutually exclusive" if @public_network && @allowed_hosts
 
       return if @refresh_registry
 

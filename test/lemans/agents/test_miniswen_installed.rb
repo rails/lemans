@@ -95,6 +95,16 @@ class MiniswenInstalledTest < Minitest::Test
     assert_equal "submitted", JSON.parse(response.raw_result)["status"]
   end
 
+  def test_public_network
+    agent, task = build_agent
+    agent.profile.environment.network = Lemans::Config::NetworkPolicy.new("public")
+    shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
+    with_openrouter_key { agent.run(task, shell) }
+
+    assert_includes shell.commands.last, "--public-network"
+    refute_includes shell.commands.last, "--allow-hosts"
+  end
+
   def test_a_history_ships_to_the_sandbox_in_place_of_the_prompt
     agent, task = build_agent
     shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })

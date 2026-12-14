@@ -7,22 +7,23 @@ require "miniswen/local"
 require "miniswen/jail/proxy"
 
 module Miniswen
-  # Runs every command in its own namespaces: none of the harness's environment,
-  # no network, read-only system, none of its files. A task that may reach some
-  # hosts gets an HTTP proxy on loopback that allows only those.
+  # Jailed commands see the image environment and a read-only system. Public
+  # mode inherits the sandbox network. An allowlist uses a private network
+  # namespace and an HTTP proxy on loopback.
   class Jail < Local
     PROXY_PORT = 3128
     PROXY_SOCKET = "/var/lib/miniswen/run/miniswen-proxy.sock"
 
-    def initialize(workdir: Dir.pwd, allowed_hosts: nil)
+    def initialize(workdir: Dir.pwd, allowed_hosts: nil, public_network: false)
       @workdir = workdir
       @allowed_hosts = allowed_hosts
+      @public_network = public_network
     end
 
     def start
       _, @stdout, @stderr, @holder = Open3.popen3(
         container_env,
-        "setpriv", "--pdeathsig=KILL", "unshare", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+        "setpriv", "--pdeathsig=KILL", "unshare", *network_namespace, "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
         "sh", "-c", setup,
         pgroup: true, unsetenv_others: true
       )
@@ -39,10 +40,12 @@ module Miniswen
 
     private
 
+    def network_namespace = @public_network ? [] : [ "--net" ]
+
     def setup = <<~SH
       set -eu
       # Bring loopback up
-      ip link set lo up
+      #{'ip link set lo up' unless @public_network}
       # Make the workdir its own mount
       mount --bind #{Shellwords.escape(@workdir)} #{Shellwords.escape(@workdir)}
       # Make private temp dirs their own mounts
@@ -61,7 +64,7 @@ module Miniswen
 
     def spawn_arguments(command, env)
       [ command_env(env),
-        "nsenter", "--target", @holder.pid.to_s, "--net", "--mount", "--pid=/proc/#{@holder.pid}/ns/pid_for_children", "--wd=#{@workdir}",
+        "nsenter", "--target", @holder.pid.to_s, *network_namespace, "--mount", "--pid=/proc/#{@holder.pid}/ns/pid_for_children", "--wdns=#{@workdir}",
         "--", "setpriv", "--bounding-set=-all", "--inh-caps=-all", "--no-new-privs", "--", "bash", "-c", command ]
     end
 
