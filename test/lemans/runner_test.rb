@@ -46,6 +46,23 @@ class RunnerTest < Minitest::Test
     end
   end
 
+  def test_resume_with_a_task_level_agent
+    with_task_dir("sample") do |task_dir|
+      bench = task_dir.parent
+      bench.join("bench.yml").write("tasks: .\nagent: { name: miniswen, model: m }\n")
+      task_dir.join("bench.yml").write("agent: { name: nop }\n")
+      config = Lemans::Config.load_file(bench.to_s)
+      tasks = config.tasks
+      store = Lemans::Stores::FS.new(bench.join("runs").to_s)
+
+      summary = Lemans::Environments.stub(:build, ->(*, **) { sandbox }) { Lemans::Runner.new(config, tasks, store:).run }
+
+      assert_equal [ "nop" ], summary.results.map(&:agent)
+      assert_predicate summary.results.first, :scored?
+      assert_empty Lemans::Runner.new(config, tasks, store:, resume: true).attempts
+    end
+  end
+
   def test_an_invalid_result_marks_the_summary
     Dir.mktmpdir do |runs_dir|
       config = oracle_config
