@@ -248,6 +248,8 @@ module Lemans
       [ verified, target ].compact.max
     end
 
+    def restart_step(mode) = mode == :reverify ? verified_step : settled_steps + 1
+
     # Carries over the steps before `step`; a reverification carries `step` itself too.
     def restart!(source, step:, mode: nil)
       @restarted_from = Restart.new(trial: source.id, step:, mode: mode&.to_s)

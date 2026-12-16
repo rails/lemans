@@ -13,6 +13,20 @@ class RunnerTest < Minitest::Test
     load_config.tap { it.load_options(agent: "oracle") }
   end
 
+  def test_resume_requires_a_reward
+    config = oracle_config
+    store = TestStore.new
+    result = Lemans::Result.from_task(config.tasks.first).completed!(:completed)
+    store.save(result)
+    resume = -> { Lemans::Runner.new(config, config.tasks, store:, resume: true).attempts }
+
+    assert_equal 1, resume.().size
+
+    result.graded!(0.0)
+
+    assert_empty resume.()
+  end
+
   def test_a_run_summarizes_and_resume_skips_scored_attempts
     Dir.mktmpdir do |runs_dir|
       config = oracle_config
@@ -54,6 +68,9 @@ class RunnerTest < Minitest::Test
   def test_a_restart_runs_one_attempt_of_a_settled_failed_run
     config = oracle_config
     task = config.tasks.first
+    task.multistep = true
+    def task.steps = 2
+
     failed = lambda do |phases: %i[environment_setup agent.1 verifier.1 agent.2], **overrides|
       result = Lemans::Result.from_task(task, model: "m/model-b", agent: "oracle", index: 3, **overrides)
       phases.each do |phase|
@@ -91,6 +108,25 @@ class RunnerTest < Minitest::Test
     attempts = Lemans::Runner.new(config, config.tasks, restarts: batch.first(2)).attempts
 
     assert_equal %w[miniswen oracle], attempts.map { it.result.agent }
+  end
+
+  def test_restart_after_shortening_a_task
+    config = load_config
+    source = Lemans::Result.from_task(config.tasks.first)
+    source.total_steps = 2
+    %i[agent.1 agent.2 verifier].each do |phase|
+      source.phase_started(phase)
+      source.phase_finished(phase)
+    end
+    2.times { source.step_completed!(:completed, Lemans::Result::Usage.zero) }
+    source.failed!(:verifier_error, "lost sandbox")
+
+    [ nil, :recover, :reverify ].each do |mode|
+      runner = Lemans::Runner.new(config, config.tasks, restarts: [ source ], restart_mode: mode)
+      error = assert_raises(Lemans::ConfigError) { runner.attempts }
+
+      assert_equal "cannot restart #{source.id}: step 2 is outside the current task's range (1..1)", error.message
+    end
   end
 
   def test_restart_modes_and_scored_runs
