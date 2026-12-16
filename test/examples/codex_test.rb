@@ -241,16 +241,18 @@ class CodexAgentTest < Minitest::Test
       [ events, status ]
     end
 
-    [ 124, 137 ].each do |exit_code|
+    { 124 => [ :agent_timeout, nil ], 137 => [ :agent_error, "codex: CLI diagnostic (exit 137)" ] }.each do |exit_code, (outcome, error)|
       status = exit_code
       response = agent.run(load_task, sandbox)
-      assert_equal "codex: CLI diagnostic (exit #{exit_code})", response.error
-      assert_equal :agent_error, response.outcome.status
+      assert_equal [ outcome, error ], [ response.outcome.status, response.error ]
       assert_equal 50, response.usage.input_tokens
       assert_equal exit_code, response.trajectory.to_atif.dig(:extra, :exit_code)
     end
+    status = 124
     events << { type: "turn.completed" }
     assert_equal :completed, agent.run(load_task, sandbox).outcome.status
+    events.replace([ "connecting" ])
+    assert_equal "codex: connecting (exit 124)", agent.run(load_task, sandbox).error
   end
 
   def test_partial_terminal_usage_without_rollout

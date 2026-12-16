@@ -174,14 +174,14 @@ class ClaudeCodeTest < Minitest::Test
   def test_interrupted_recoveries
     @environment.sessions["-app/SESSION.jsonl"] += "\n" + JSON.generate(assistant("one"))
     @environment.report = nil
-    @environment.status = 124
+    @environment.status = 137
     @environment.duration = 2
     first = JSON.parse(@agent.run(@task, @environment).raw_result)
     first["pricing"] = { "test-model" => { "output" => 10 } }
 
     interrupted = TestClaudeEnvironment.new
     interrupted.sessions = { "-app/SESSION.jsonl" => [ assistant("two"), assistant("two") ].map { JSON.generate(it) }.join("\n") }
-    interrupted.status = 124
+    interrupted.status = 137
     interrupted.duration = 3
     second = @agent.run(@task, interrupted, history: JSON.generate(first))
     assert_equal :agent_error, second.outcome.status
@@ -325,18 +325,20 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal 1, JSON.parse(response.raw_result).fetch("session_files").size
 
     @environment.duration = @profile.timeout
-    [ 124, 137 ].each do |exit_code|
+    { 124 => [ :agent_timeout, nil ], 137 => [ :agent_error, "claude-code: no result (exit 137): connection reset" ] }.each do |exit_code, (outcome, error)|
       @environment.status = exit_code
       response = @agent.run(@task, @environment)
-      assert_equal :agent_error, response.outcome.status
-      assert_includes response.error, "no result (exit #{exit_code})"
+      assert_equal [ outcome, error ], [ response.outcome.status, response.error ]
       assert_equal "Fix this.\n", response.trajectory.steps.first[:message]
       assert_nil response.usage.estimated_cost_usd
     end
 
+    @environment.sessions.clear
+    @environment.status = 124
+    assert_includes @agent.run(@task, @environment).error, "no result (exit 124)"
+
     @environment.status = 0
     @environment.report = { type: "result", subtype: "success" }
-    @environment.sessions.clear
     response = @agent.run(@task, @environment)
     assert_includes response.error, "no native session transcript"
     assert_nil response.trajectory

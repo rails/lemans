@@ -204,15 +204,19 @@ class AntigravityTest < Minitest::Test
 
           receipt = events.pop
           events << "agy diagnostic"
-          [ 124, 137 ].each do |code|
+          errors = { 124 => [ :agent_timeout, nil ], 137 => [ :agent_error, "antigravity: no successful result (exit 137): agy diagnostic" ] }
+          errors.each do |code, (outcome, error)|
             exit_code = code
             log = nil
             interrupted = @agent.run(@task, env, history: JSON.generate(prior)) { |io| log = io.read }
             assert_equal [ *events.first(2).map { JSON.generate(it) }, "agy diagnostic" ].join("\n"), log
-            assert_equal :agent_error, interrupted.outcome.status
-            assert_includes interrupted.error, "no successful result (exit #{code}): agy diagnostic"
+            assert_equal [ outcome, error ], [ interrupted.outcome.status, interrupted.error ]
             assert_equal response.usage, interrupted.usage
           end
+          exit_code = 124
+          init = events.shift
+          assert_includes @agent.run(@task, env, history: JSON.generate(prior)).error, "no successful result (exit 124)"
+          events.unshift(init)
           events[-1] = receipt
           files[transcript] = JSON.generate(first)
           stale = @agent.run(@task, env, history: JSON.generate(prior))

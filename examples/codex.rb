@@ -62,7 +62,9 @@ class CodexAgent < Lemans::Agent
       status = terminal&.fetch("type")&.delete_prefix("turn.")
       id = prior&.fetch("thread_id") || reported_id
       rollouts = Rollout.collect(environment, id)
-      if !id || reported_id != id || status != "completed"
+      if !terminal && finished.exit_code == 124 && reported_id && reported_id == id
+        outcome = :agent_timeout
+      elsif !id || reported_id != id || status != "completed"
         diagnostic = terminal&.dig("error", "message") || events.reverse_each.find { it["type"] == "error" }&.fetch("message")
         diagnostic ||= output.grep(String).last(20).join.strip
         error = "codex: #{diagnostic} (exit #{finished.exit_code})"
@@ -81,7 +83,7 @@ class CodexAgent < Lemans::Agent
         "pricing" => prices.compact, "pricing_unit" => "USD per million tokens"
       }.compact
       result["billed_cost_usd"] = prior ? prior["billed_cost_usd"] : 0.0 if @auth["auth_mode"] == "chatgptAuthTokens"
-      response_for(result, error:)
+      response_for(result, status: outcome || :completed, error:)
     end
   end
 
