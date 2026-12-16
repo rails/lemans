@@ -209,6 +209,33 @@ class ConfigTest < Minitest::Test
     end
   end
 
+  def test_inherited_network_hosts
+    Dir.mktmpdir do |dir|
+      root = Pathname(dir)
+      root.join("bench.yml").write(<<~YAML)
+        agent: { name: miniswen, model: m, environment: { network: { mode: allowlist, hosts: [openrouter.ai] } } }
+        verifier: { environment: { network: { mode: allowlist, hosts: [openrouter.ai] } } }
+        environment: { network: { mode: allowlist, hosts: [openrouter.ai] } }
+      YAML
+      child = root.join("child")
+      child.mkpath
+      child.join("bench.yml").write(<<~YAML)
+        inherit_from: ../bench.yml
+        agent: { environment: { network: { mode: public } } }
+        verifier: { environment: { network: { mode: none } } }
+        environment: { network: { mode: public } }
+      YAML
+      config = Lemans::Config.load_file(child.to_s)
+      policies = [ config.agent.environment, config.verifier.environment, config.environment ].map(&:network)
+
+      assert_equal %w[public none public], policies.map(&:mode)
+      assert_equal [ nil ], policies.map(&:hosts).uniq
+
+      child.join("bench.yml").write("inherit_from: ../bench.yml\nagent: { environment: { network: { mode: public, hosts: [a.com] } } }\n")
+      assert_raises(Lemans::ConfigError) { Lemans::Config.load_file(child.to_s) }
+    end
+  end
+
   def test_a_task_bench_yml_tunes_the_bench_for_that_task
     Dir.mktmpdir do |dir|
       root = Pathname(dir)

@@ -43,6 +43,11 @@ module Lemans
           environment["dockerfile"] = root.join("environment/Dockerfile").to_s if root.join("environment/Dockerfile").file? && !environment.key?("dockerfile")
           verifier = (contents["verifier"] ||= {})
           verifier["verification"] = root.join(Verifier::VERIFICATION_DIR).to_s if root.join(Verifier::VERIFICATION_DIR).directory? && !verifier.key?("verification")
+          # Inherited hosts make no sense under a mode that takes none
+          [ %w[environment], %w[agent environment], %w[verifier environment] ].each do |section|
+            network = contents.dig(*section, "network")
+            network["hosts"] ||= nil if network&.key?("mode") && network["mode"] != "allowlist"
+          end
           contents = parent.to_h.deep_merge(contents)
         end
 
