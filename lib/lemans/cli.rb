@@ -107,7 +107,7 @@ module Lemans
     desc "restart RUN...", "Continue failed multistep runs from their last settled step in new runs"
     long_desc <<~DESC
       RUN is a run directory or a trial id; every run named restarts under the same options. The new run replays the settled steps' agent patches in a
-      fresh sandbox and starts at the next step; the failed run stays as it is. --recover also replays
+      fresh sandbox, runs their gates again, and starts at the next step; the failed run stays as it is. --recover also replays
       the failed step's partial patch and lets the agent go on from its history; --reverify replays the
       graded step's patch and runs its verification again.
     DESC

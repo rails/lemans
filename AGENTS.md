@@ -8,7 +8,7 @@ Each layer may look down, never up:
 
 1. **CLI** (commands, reporters, `CLI::Report`) — builds Config, Store, Runner; renders. Nothing below knows a terminal exists.
 2. **Runner** (`Executor`, `Runner::Task`) — scheduling, concurrency, resume; the only place run status, reporter events, and result persistence (`store.save`) meet.
-3. **Trial** (+ `Trial::Setup`/`Snapshot`/`Patch`/`Verifier`) — executes one attempt, fills the Result, saves artifacts through the store. Standalone-runnable: `Trial.new(task).run` from a console needs no runner machinery — keep it that way.
+3. **Trial** (+ `Trial::Setup`/`Patch`/`Verifier`) — executes one attempt, fills the Result, saves artifacts through the store. Standalone-runnable: `Trial.new(task).run` from a console needs no runner machinery — keep it that way.
 4. **Agents / Environments** — adapters doing the work; they report through return values.
 5. **Config / TaskDefinition** — passive data, parsed once; knows nothing above it.
 

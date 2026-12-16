@@ -199,41 +199,60 @@ class ResultTest < Minitest::Test
     source.failed!(:agent_error, "the provider went away")
   end
 
-  def restarted(source, step:, mode: nil, names: nil, through: nil, now: Time.utc(2026, 10, 6, 12, 0, 0))
-    result = build_result.restart!(source, step:, mode:)
-    result.phase_started(:environment_setup, now - 30)
-    result.phase_finished(:environment_setup, now - 5)
-    result.adopt_phases!(source, names, **{ through:, now: }.compact)
-  end
-
   def test_restart
     source = failed_multistep_result
+    result = build_result.restart!(source, step: 3)
 
     assert_equal 2, source.settled_steps
     assert_equal 0, build_result.settled_steps
     assert_equal 2, source.verified_step
     assert_nil build_result.verified_step
 
-    now = Time.utc(2026, 10, 6, 12, 0, 0)
-    result = restarted(source, step: 3, names: %i[agent.1 verifier.1 agent.2 verifier.2], now:)
-
     assert_equal Lemans::Result::Restart.new(trial: source.id, step: 3), result.restarted_from
-    assert_equal 2, result.steps.size
+    assert_equal source.steps.first(2), result.steps
     assert_in_delta 0.2, result.usage.estimated_cost_usd
-    assert_equal %i[environment_setup agent.1 verifier.1 agent.2 verifier.2], result.phases.map(&:name)
-
-    # The settled phases end now, the new setup moved back in front of them
-    # keeping its own length; the gaps of the original run survive.
-    assert_equal now, result.phases.last.finished_at
-    assert_equal now - 210, result.phases[1].started_at
-    assert_equal now - 210, result.phases[0].finished_at
-    assert_in_delta 25.0, result.phases[0].duration
-    assert_in_delta 235.0, result.duration
 
     restored = Lemans::Result.from_json(JSON.parse(JSON.generate(result.as_json), symbolize_names: true))
 
     assert_equal result.restarted_from, restored.restarted_from
     assert_nil Lemans::Result.from_json(JSON.parse(JSON.generate(source.as_json), symbolize_names: true)).restarted_from
+  end
+
+  def test_restart_preserves_phase_timestamps
+    source = failed_multistep_result
+    original = source.phases.map(&:as_json)
+    now = Time.utc(2026, 10, 6, 12)
+    result = build_result.restart!(source, step: 2, mode: :reverify)
+
+    result.started_at = now - 32.5
+    result.phase_started(:"verifier.2", now - 4.75)
+    result.phase_finished(:"verifier.2", now)
+    result.finished_at = now + 1
+    restored = Lemans::Result.from_json(JSON.parse(JSON.generate(result.as_json), symbolize_names: true))
+
+    assert_equal %i[environment_setup agent.1 verifier.1 agent.2 verifier.2], restored.phases.map(&:name)
+    assert_equal original.first(4), restored.phases.first(4).map(&:as_json)
+    assert_equal now - 4.75, restored.phases.last.started_at
+    assert_equal now - 32.5, restored.started_at
+    assert_equal now + 1, restored.finished_at
+    assert_in_delta 33.5, restored.duration
+    assert_equal original, source.phases.map(&:as_json)
+  end
+
+  def test_restart_boundaries_after_failed_replay
+    source = failed_multistep_result
+
+    [ nil, :recover, :reverify ].each do |mode|
+      result = build_result.restart!(source, step: 3, mode:)
+      result.failed!(:verifier_error, "gate scored zero")
+      restored = Lemans::Result.from_json(JSON.parse(JSON.generate(result.as_json), symbolize_names: true))
+
+      assert_equal 2, restored.settled_steps
+      assert_equal(mode == :reverify ? 3 : 2, restored.verified_step)
+      assert_equal source.phases.first(mode ? 6 : 5).map(&:as_json), restored.phases.map(&:as_json)
+      assert_equal source.steps.first(mode == :reverify ? 3 : 2).map(&:as_json), restored.steps.map(&:as_json)
+      assert_in_delta(mode ? 0.3 : 0.2, restored.usage.estimated_cost_usd)
+    end
   end
 
   def test_total_steps
@@ -263,24 +282,17 @@ class ResultTest < Minitest::Test
 
   def test_restart_modes
     source = failed_multistep_result
-    now = Time.utc(2026, 10, 6, 12, 0, 0)
 
-    # A recovery aligns on the partial phase it continues, without copying it.
-    recovered = restarted(source, step: 3, mode: :recover, names: %i[agent.1 verifier.1 agent.2 verifier.2],
-                                  through: :"agent.3", now:)
+    recovered = build_result.restart!(source, step: 3, mode: :recover)
 
     assert_equal "recover", recovered.restarted_from.mode
-    assert_equal 2, recovered.steps.size
-    # agent.3 ran 8s, 2s after verifier.2: its continuation starts at now - 8.
-    assert_equal now - 10, recovered.phases.last.finished_at
+    assert_equal source.steps.first(2), recovered.steps
 
     # A reverification carries the graded step along with its agent phase.
-    reverified = restarted(source, step: 2, mode: :reverify, names: %i[agent.1 verifier.1 agent.2], now:)
+    reverified = build_result.restart!(source, step: 2, mode: :reverify)
 
-    assert_equal 2, reverified.steps.size
-    assert_equal %i[environment_setup agent.1 verifier.1 agent.2], reverified.phases.map(&:name)
+    assert_equal source.steps.first(2), reverified.steps
     assert_in_delta 0.2, reverified.usage.estimated_cost_usd
-    assert_equal now, reverified.phases.last.finished_at
 
     # A single-step run graded before keeps its agent outcome and usage.
     single = build_result

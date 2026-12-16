@@ -98,7 +98,7 @@ class MiniswenAdapterTest < Minitest::Test
     assert_equal 2, response.usage.steps
     assert_equal "model_registry", JSON.parse(response.raw_result).dig("estimated_cost_source", "name")
     environment = TestEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
-    trial = agent.stub(:run, response) { Lemans::Trial.new(task, agent:, environment:).run }
+    trial = agent.stub(:run, response) { run_trial(task, agent:, environment:) }
     assert_equal :completed, trial.status
 
     assert_equal "ATIF-v1.7", trajectory["schema_version"]
@@ -180,7 +180,7 @@ class MiniswenAdapterTest < Minitest::Test
 
   def test_unpriced_call_reaches_trial_as_accounting_error
     agent, task = build_agent(SUBMIT, model: "test-unpriced")
-    result = Lemans::Trial.new(task, agent:, environment: TestEnvironment.new).run
+    result = run_trial(task, agent:, environment: TestEnvironment.new)
 
     assert_predicate result.outcome, :accounting_error?
   end
