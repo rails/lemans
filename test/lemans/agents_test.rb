@@ -52,11 +52,12 @@ class AgentsTest < Minitest::Test
 
   def test_unknown_agent
     Lemans::Agents.register(TestAgent::NAME, TestAgent)
+    known = Lemans::Agents.names.join(", ")
 
     error = assert_raises(Lemans::ConfigError) do
       Lemans::Agents.build("nope", profile: Lemans::Config::Agent.new("nope", "some/model"))
     end
 
-    assert_equal "unknown agent \"nope\" (known: nop, oracle, miniswen, miniswen-installed, test-agent)", error.message
+    assert_equal "unknown agent \"nope\" (known: #{known})", error.message
   end
 end
