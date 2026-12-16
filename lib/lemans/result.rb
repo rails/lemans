@@ -138,6 +138,7 @@ module Lemans
                 :profile_digest, :task_digest, :revision
 
     attr_accessor :tags, :metadata, :restarted_from, :total_steps
+    attr_writer :started_at, :finished_at
 
     attr_reader :phases, :steps
 
@@ -179,9 +180,9 @@ module Lemans
       phases.last.finish!(finished_at)
     end
 
-    def started_at = phases.first&.started_at
+    def started_at = @started_at || phases.first&.started_at
 
-    def finished_at = phases.last&.finished_at
+    def finished_at = @started_at ? @finished_at : phases.last&.finished_at
 
     def status = outcome.status
 
@@ -235,42 +236,37 @@ module Lemans
     # A step is settled once the next one started: it passed its gate and left a savepoint.
     def settled_steps
       names = phases.map(&:name)
-      (1..steps.to_a.size).count { names.include?(:"agent.#{it + 1}") }
+      settled = (1..steps.to_a.size).count { names.include?(:"agent.#{it + 1}") }
+      restarted_from ? [ settled, restarted_from.step - 1 ].max : settled
     end
 
     # The step whose verification ran last, nil when none did
     def verified_step
-      name = phases.reverse.find { it.name.to_s.match?(/\Averifier(\.\d+)?\z/) }&.name or return nil
-      name.to_s[/\.(\d+)\z/, 1]&.to_i || steps&.size || 1
+      name = phases.reverse.find { it.name.to_s.match?(/\Averifier(\.\d+)?\z/) }&.name
+      verified = name.to_s[/\.(\d+)\z/, 1]&.to_i || steps&.size || 1 if name
+      target = restarted_from.step if restarted_from&.mode == "reverify"
+      [ verified, target ].compact.max
     end
 
     # Carries over the steps before `step`; a reverification carries `step` itself too.
     def restart!(source, step:, mode: nil)
       @restarted_from = Restart.new(trial: source.id, step:, mode: mode&.to_s)
-      carried = mode == :reverify ? step : step - 1
+      source.phases.each do |phase|
+        target = phase.name == :agent || phase.name == :"agent.#{step}"
+        break if target && !mode
 
+        phases << phase.dup
+        break if target
+      end
+
+      carried = mode == :reverify ? step : step - 1
       if source.steps
         source.steps.first(carried).each { step_completed!(it.outcome, it.usage, duration: it.duration) }
       elsif carried.positive?
         # A single-step run graded before keeps its agent outcome; a failed grading lost it.
         completed!(source.scored? ? source.outcome : Outcome.new(:completed), source.usage)
       end
-      self
-    end
-
-    # Splices in the named phases of the source run, shifted so that its
-    # `through` phase ends now, and moves this run's environment setup back in
-    # front of them: the timeline reads as one run.
-    def adopt_phases!(source, names, through: names.last, now: Time.now.utc)
-      delta = now - source.phases.find { it.name == through }.finished_at
-
-      setup = phases.first
-      shift = source.phases.find { it.name == setup.name }.finished_at + delta - setup.finished_at
-      phases[0] = Phase.new(setup.name, started_at: setup.started_at + shift, finished_at: setup.finished_at + shift)
-
-      source.phases.select { names.include?(it.name) }.each do |phase|
-        phases << Phase.new(phase.name, started_at: phase.started_at + delta, finished_at: phase.finished_at + delta)
-      end
+      @usage = source.usage if mode == :recover
       self
     end
 
@@ -285,8 +281,8 @@ module Lemans
         tags:, metadata:, phases: phases.map(&:as_json),
         steps: steps&.map(&:as_json), total_steps:,
         reward:, credit:, features:, outcome: outcome.as_json, usage: usage.as_json, duration:,
-        started_at: started_at&.iso8601,
-        finished_at: finished_at&.iso8601
+        started_at: started_at&.iso8601(6),
+        finished_at: finished_at&.iso8601(6)
       }.compact
     end
 
@@ -302,6 +298,8 @@ module Lemans
         result.metadata = data[:metadata] || {}
         result.restarted_from = Restart.new(**data[:restarted_from]) if data[:restarted_from]
         result.total_steps = data[:total_steps]
+        result.started_at = Time.parse(data[:started_at]) if data[:started_at]
+        result.finished_at = Time.parse(data[:finished_at]) if data[:finished_at]
         phases_from(data).each { result.phases << it }
 
         # Steps first: the stored outcome/usage below override the aggregates.
