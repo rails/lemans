@@ -301,6 +301,10 @@ module Miniswen
 
     def start(instruction)
       @cache_id = SecureRandom.uuid
+      @steps = 0
+      @estimated_cost = @billed_cost = @cost = 0.0
+      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 }
+
       uname = execute("uname -srvm").output.to_s.strip
       @messages = [
         { role: "system", content: SYSTEM_TEMPLATE },
@@ -309,10 +313,6 @@ module Miniswen
                                         system_information: uname,
                                         macos_sed_note: uname.start_with?("Darwin") ? "\n#{MACOS_SED_NOTE}" : "") }
       ]
-
-      @steps = 0
-      @estimated_cost = @billed_cost = @cost = 0.0
-      @totals = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, thinking_tokens: 0, cache_write_tokens: 0 }
       @started_at = @clock.call
     end
 
