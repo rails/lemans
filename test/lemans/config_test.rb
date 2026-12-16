@@ -21,6 +21,7 @@ class ConfigTest < Minitest::Test
     config = Lemans::Config.new
 
     assert_equal "miniswen", config.agent_name
+    assert_empty config.models
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
     assert_empty config.tasks
