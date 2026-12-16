@@ -99,7 +99,8 @@ module Lemans
         {
           name:,
           started_at: started_at.iso8601(6),
-          finished_at: finished_at&.iso8601(6)
+          finished_at: finished_at&.iso8601(6),
+          duration:
         }
       end
 
