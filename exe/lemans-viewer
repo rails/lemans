@@ -14,7 +14,7 @@
 #
 #   The home page lists every run the way `lemans report` does, with a task
 #   search, model/agent/outcome filters, and sorting by time, tokens, cost,
-#   score, credit, or progress (multistep runs: steps completed out of the
+#   reward, credit, or progress (multistep runs: steps completed out of the
 #   task's steps, "2/5"). A run's page shows its result, artifacts (patch,
 #   verifier log, checks), and the trajectory as a chat: markdown messages,
 #   each bash call with its output as a terminal block, reasoning behind a
@@ -285,7 +285,7 @@ module LemansViewer # :nodoc: all
       duration: { label: "duration", key: r => r.duration, numeric: true },
       tokens: { label: "tokens", key: r => r.tokens, numeric: true },
       cost: { label: "cost", key: r => r.cost_usd, numeric: true },
-      score: { label: "score", key: r => r.reward, numeric: true },
+      score: { label: "reward", key: r => r.reward, numeric: true },
       credit: { label: "credit", key: r => r.credit, numeric: true },
       progress: { label: "progress", key: r => r.total_steps ? r.completed_steps / r.total_steps : null, numeric: true },
       steps: { label: "steps", key: r => r.steps, numeric: true },
