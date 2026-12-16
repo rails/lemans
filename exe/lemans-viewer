@@ -285,6 +285,7 @@ module LemansViewer # :nodoc: all
       duration: { label: "duration", key: r => r.duration, numeric: true },
       tokens: { label: "tokens", key: r => r.tokens, numeric: true },
       cost: { label: "cost", key: r => r.cost_usd, numeric: true },
+      estimated: { label: "estimated cost", key: r => r.estimated_cost_usd, numeric: true },
       score: { label: "reward", key: r => r.reward, numeric: true },
       credit: { label: "credit", key: r => r.credit, numeric: true },
       progress: { label: "progress", key: r => r.total_steps ? r.completed_steps / r.total_steps : null, numeric: true },
@@ -345,9 +346,11 @@ module LemansViewer # :nodoc: all
     }
 
     const shortModel = model => (model || "").split("/").pop() || "(default)";
+    const estimateDiffers = (cost, estimated) => estimated !== null && estimated !== undefined && estimated !== cost;
     const fmt = {
       num(value, digits = 4) { return value === null || value === undefined ? "-" : Number(Number(value).toFixed(digits)).toString(); },
       cost(value) { return value === null || value === undefined ? "-" : `$${Number(value).toFixed(4)}`; },
+      costs(cost, estimated) { return estimateDiffers(cost, estimated) ? `${fmt.cost(cost)} (${fmt.cost(estimated)} estimated)` : fmt.cost(cost); },
       int(value) { return value === null || value === undefined ? "-" : Number(value).toLocaleString("en-US"); },
       duration(sec) {
         if (sec === null || sec === undefined) return "-";
@@ -390,9 +393,9 @@ module LemansViewer # :nodoc: all
     function tally(rows) {
       const scored = rows.filter(r => r.scored).length;
       const solved = rows.filter(r => (r.reward || 0) >= 1).length;
-      const cost = rows.reduce((sum, r) => sum + (r.cost_usd || 0), 0);
+      const [cost, estimated] = ["cost_usd", "estimated_cost_usd"].map(key => rows.reduce((sum, r) => sum + (r[key] || 0), 0));
       const rank = scored > 0 ? ` (${Math.round(100 * solved / scored)}%)` : "";
-      return `${rows.length} trials: ${scored} scored, ${rows.length - scored} invalid, ${solved} solved${rank} · $${cost.toFixed(4)}`;
+      return `${rows.length} trials: ${scored} scored, ${rows.length - scored} invalid, ${solved} solved${rank} · ${fmt.costs(cost, estimated)}`;
     }
 
     const featureOf = (row, column) => row.features ? row.features[column.slice("feat:".length)] : undefined;
@@ -489,14 +492,16 @@ module LemansViewer # :nodoc: all
     function runsTable(rows, fractional) {
       if (!rows.length) return el("div", { class: "empty" }, "no runs match");
       const multistep = rows.some(r => r.completed_steps !== null && r.completed_steps !== undefined);
+      const estimates = rows.some(r => estimateDiffers(r.cost_usd, r.estimated_cost_usd));
       const features = featureColumns(rows);
       const columns = [
         ["", null], ["task", "task"], ["agent", null], ["model", "model"], ["reward", "score"],
-        fractional && ["credit", "credit"], multistep && ["progress", "progress"], ["outcome", null], ["cost", "cost"], ["steps", "steps"],
+        fractional && ["credit", "credit"], multistep && ["progress", "progress"], ["outcome", null], ["cost", "cost"],
+        estimates && ["estimated", "estimated"], ["steps", "steps"],
         ["tokens", "tokens"], ["duration", "duration"], ["started", "time"],
         ...features.map(f => [f, f]), ["trial", null]
       ].filter(Boolean);
-      const numeric = new Set(["reward", "credit", "progress", "cost", "steps", "tokens", "duration", ...features]);
+      const numeric = new Set(["reward", "credit", "progress", "cost", "estimated", "steps", "tokens", "duration", ...features]);
       const header = el("tr", {}, columns.map(([label, sort]) =>
         el("th", { class: [sort && "sortable", sort === state.filters.sort && "sorted", numeric.has(label) && "num"].filter(Boolean).join(" "),
                    onclick: sort && (() => setFilter("sort", sort, sort === state.filters.sort)) },
@@ -511,6 +516,7 @@ module LemansViewer # :nodoc: all
         multistep && el("td", { class: "num", title: "steps completed / task steps" }, fmt.progress(r)),
         el("td", {}, outcomeBadge(r)),
         el("td", { class: "num" }, fmt.cost(r.cost_usd)),
+        estimates && el("td", { class: "num", title: "at published API rates" }, fmt.cost(r.estimated_cost_usd)),
         el("td", { class: "num" }, fmt.int(r.steps)),
         el("td", { class: "num" }, fmt.int(r.tokens)),
         el("td", { class: "num" }, fmt.duration(r.duration)),
@@ -569,7 +575,7 @@ module LemansViewer # :nodoc: all
           row.credit !== row.reward && fact("credit", fmt.num(row.credit)),
           row.completed_steps !== null && row.completed_steps !== undefined && fact("progress", fmt.progress(row)),
           ...Object.entries(row.features || {}).map(([name, passed]) => fact(`feat:${name}`, fmt.feature(passed))),
-          fact("cost", fmt.cost(row.cost_usd)),
+          fact("cost", fmt.costs(row.cost_usd, row.estimated_cost_usd)),
           fact("steps", fmt.int(row.steps)),
           fact("tokens", `${fmt.int(usage.input_tokens)} in · ${fmt.int(usage.output_tokens)} out · ${fmt.int(usage.cached_tokens)} cached`),
           fact("duration", fmt.duration(row.duration)),
@@ -618,7 +624,7 @@ module LemansViewer # :nodoc: all
             turns.append(el("h2", { class: "step" },
               el("span", { style: "color: var(--ink)" }, entry.step ? `Step ${entry.step}` : "Final step"),
               t.extra?.status && el("span", { class: "badge" }, t.extra.status),
-              el("span", {}, `${fmt.int(metrics.total_steps)} turns · ${fmt.cost(metrics.total_cost_usd)} · ${entry.name}`)));
+              el("span", {}, `${fmt.int(metrics.total_steps)} turns · ${fmt.costs(metrics.total_cost_usd, metrics.extra?.estimated_cost_usd)} · ${entry.name}`)));
           }
           const rendered = renderTurns(index, t.steps || [], starred, query);
           shown += rendered.shown; total += rendered.total;
@@ -731,7 +737,7 @@ module LemansViewer # :nodoc: all
         took !== null && el("span", { class: "took", title: "until the next turn" }, fmt.duration(took)),
         step.timestamp && el("span", {}, new Date(step.timestamp).toLocaleTimeString()),
         metrics && el("span", {}, `${fmt.int(metrics.prompt_tokens)} in · ${fmt.int(metrics.completion_tokens)} out`),
-        metrics?.cost_usd !== undefined && el("span", {}, fmt.cost(metrics.cost_usd)));
+        metrics?.cost_usd !== undefined && el("span", {}, fmt.costs(metrics.cost_usd, metrics.extra?.estimated_cost_usd)));
     }
 
     function speech(text, thought = false, query = "") {
