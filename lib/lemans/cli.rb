@@ -76,14 +76,15 @@ module Lemans
     option :backend, desc: "Sandbox backend: docker (default), daytona, or one registered by --require"
     option :resume, type: :boolean, default: false, desc: "Skip trials that already have a result"
     def run_bench
-      # The bundled pricing registry ages faster than the gem: refresh once up
-      # front, so every trial prices completions against the same revision.
-      Miniswen.refresh_registry!
-
       config = Config.load_file(options[:bench])
       config.load_options(**options.transform_keys(&:to_sym))
 
       tasks = filter_tasks(config.tasks, tags: options[:tag], name: options[:task])
+      validate_models!(config)
+
+      # The bundled pricing registry ages faster than the gem: refresh once up
+      # front, so every trial prices completions against the same revision.
+      Miniswen.refresh_registry!
 
       store = Stores::FS.new(options[:runs_dir], filterer: SecretsFilter.default)
 
@@ -248,6 +249,12 @@ module Lemans
     end
 
     private
+
+    def validate_models!(config)
+      return if config.models.any? && config.models.none? { it.to_s.strip.empty? }
+
+      raise Thor::Error, "lemans: specify --model (or agent.model in bench.yml)"
+    end
 
     def execute(runner, store, tasks)
       reporter =

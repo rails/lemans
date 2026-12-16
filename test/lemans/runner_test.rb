@@ -83,7 +83,8 @@ class RunnerTest < Minitest::Test
   end
 
   def test_a_restart_runs_one_attempt_of_a_settled_failed_run
-    config = oracle_config
+    config = load_config
+    config.agent.models = []
     task = config.tasks.first
     task.multistep = true
     def task.steps = 2
@@ -102,6 +103,7 @@ class RunnerTest < Minitest::Test
     attempts = restart.(failed.())
 
     assert_equal 1, attempts.size
+    assert_equal "oracle", attempts.first.result.agent
     assert_equal "m/model-b", attempts.first.model
     assert_equal 3, attempts.first.index
 

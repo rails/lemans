@@ -8,6 +8,8 @@
 - Breaking: custom backends must return a command's full output from `exec`, captured where the agent can't change it.
 - Breaking: Docker is now the default backend. Select Daytona with `--backend daytona` or `environment.backend: daytona` in `bench.yml`.
 - The built-in Daytona backend and `lemans-remote` now use Daytona v2 (Linux microVMs).
+- Breaking: there's no default model anymore (used to be `openrouter/z-ai/glm-5.2` if `bench.yml` had no `agent` section). Set `agent.model` in `bench.yml` or pass `--model`.
+- `agent.name` is optional in `bench.yml` and defaults to `miniswen`. `agent.model` is optional if you pass `--model`.
 - `lemans report` and `cost_limit` use the billed cost, falling back to the estimate.
 - Unknown token counts and costs stay unknown instead of becoming 0.
 - Failed trials record what the agent spent (unknown if it died without reporting).
