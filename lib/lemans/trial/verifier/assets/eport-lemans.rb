@@ -4,7 +4,11 @@
 # (that is `-r eport-lemans`, resolved from /tests on the LOAD_PATH).
 module LemansReport
   class << self
-    attr_accessor :base_credit
+    attr_accessor :base_reward
+
+
+    # Old 1.x tasks used `base_credit`, so we alias it to `base_reward` for compatibility.
+    alias base_credit= base_reward=
 
     def points = @points ||= {}
   end

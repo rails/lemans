@@ -22,7 +22,7 @@ class BoardReporterTest < Minitest::Test
     out = StringIO.new
     reporter = build_reporter(out).start
     reporter.record(:started, runner_task)
-    reporter.record(:finished, result)
+    reporter.record(:finished, result(reward: 0.4))
     reporter.stop
 
     assert_includes out.string, "hello-world"

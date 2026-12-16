@@ -4,7 +4,7 @@ require "test_helper"
 require "csv"
 
 class CLIReportTest < Minitest::Test
-  def store_result(store, trial:, task: "hello-world", agent: "miniswen", reward: 1.0, credit: reward,
+  def store_result(store, trial:, task: "hello-world", agent: "miniswen", reward: 1.0,
                    outcome: :completed, detail: nil, cost: 0.0001, billed_cost_usd: nil, tags: [],
                    model: "openrouter/deepseek/deepseek-v4-flash", metadata: {},
                    tokens: { input_tokens: 900, output_tokens: 100 }, duration: 10, steps: 2)
@@ -17,7 +17,7 @@ class CLIReportTest < Minitest::Test
 
     usage = tokens && Lemans::Result::Usage.new(cached_tokens: 0, steps:, estimated_cost_usd: cost, billed_cost_usd:, **tokens)
     result.completed!(Lemans::Result::Outcome.new(outcome, detail), usage)
-    result.graded!(reward, credit:) unless reward.nil?
+    result.graded!(reward) unless reward.nil?
     store.save(result)
     result
   end
@@ -29,7 +29,7 @@ class CLIReportTest < Minitest::Test
                           metadata: { "category" => "full-features", "app" => "campfire" })
       store_result(store, trial: "hello-world__bbb", reward: nil, outcome: :environment_error,
                           detail: "the daemon is down", cost: nil, tokens: nil)
-      store_result(store, trial: "other-task__ccc", task: "other-task", reward: 0.0, credit: 0.4,
+      store_result(store, trial: "other-task__ccc", task: "other-task", reward: 0.4,
                           metadata: { "app" => "campfire" })
       yield store
     end
@@ -40,21 +40,20 @@ class CLIReportTest < Minitest::Test
       report = Lemans::CLI::Report.load(store)
       rows = report.to_rows
 
-      assert_equal %w[task agent model reward credit outcome cost tokens steps time trial], rows.first
+      assert_equal %w[task agent model reward outcome cost tokens steps time trial], rows.first
       assert_includes rows.flatten, "hello-world__aaa"
 
       solved = rows.find { it.include?("hello-world__aaa") }
 
       # Tokens sum the whole prompt and completion.
       assert_equal "1.0K", solved[rows.first.index("tokens")]
-      assert_equal "1", solved[rows.first.index("credit")]
+      assert_equal "1.00", solved[rows.first.index("reward")]
       assert_equal "10s", solved[rows.first.index("time")]
       assert_equal "$0", solved[rows.first.index("cost")]
 
       partial = rows.find { it.include?("other-task__ccc") }
 
-      assert_equal "0", partial[rows.first.index("reward")]
-      assert_equal "0.4", partial[rows.first.index("credit")]
+      assert_equal "0.40", partial[rows.first.index("reward")]
       assert_equal "$0.0001", partial[rows.first.index("cost")]
 
       invalid = rows.find { it.include?("hello-world__bbb") }
@@ -62,10 +61,9 @@ class CLIReportTest < Minitest::Test
       assert_includes invalid, "environment_error"
       # A missing reward reads as absent, not as zero.
       assert_equal "-", invalid[rows.first.index("reward")]
-      assert_equal "-", invalid[rows.first.index("credit")]
       assert_equal "-", invalid[rows.first.index("tokens")]
       assert_equal "-", invalid[rows.first.index("cost")]
-      assert_includes report.summary_lines.join("\n"), "3 trials: 2 scored, 1 invalid, 1 solved (50%) · credit 0.70"
+      assert_includes report.summary_lines.join("\n"), "3 trials: 2 scored, 1 invalid, 2 solved (100%) · reward 0.70"
     end
   end
 
@@ -135,17 +133,17 @@ class CLIReportTest < Minitest::Test
     assert_equal [ 1.0 / 3, 0.0, nil, nil, nil ], CSV.parse(details.to_csv, headers: true).map { |row| row["cache_ratio"]&.to_f }
   end
 
-  def test_the_credit_column_appears_only_once_a_credit_differs_from_its_reward
+  def test_the_summary_quotes_the_mean_reward_only_once_a_reward_is_fractional
     Dir.mktmpdir do |dir|
       store = Lemans::Stores::FS.new(dir)
       store_result(store, trial: "hello-world__aaa", reward: 1.0)
       store_result(store, trial: "hello-world__bbb", reward: nil, outcome: :environment_error, cost: nil, tokens: nil)
-      report = Lemans::CLI::Report.load(store)
 
-      refute_includes report.to_rows.first, "credit"
-      refute_includes Lemans::CLI::Report::Aggregate.new(report, keys: %i[task]).to_rows.first, "credit"
-      refute_includes report.summary_lines.join, "credit"
-      assert_includes report.to_csv.lines.first, "credit"
+      refute_includes Lemans::CLI::Report.load(store).summary_lines.join, "reward"
+
+      store_result(store, trial: "hello-world__ccc", reward: 0.4)
+
+      assert_includes Lemans::CLI::Report.load(store).summary_lines.join, "2 solved (100%) · reward 0.70"
     end
   end
 
@@ -193,18 +191,18 @@ class CLIReportTest < Minitest::Test
       store = Lemans::Stores::FS.new(runs_dir)
       store_result(store, trial: "a__1", model: "openrouter/openai/gpt-5.6-luna", reward: 1.0)
       store_result(store, trial: "a__2", model: "openrouter/openai/gpt-5.6-luna", reward: 0.0)
-      store_result(store, trial: "a__3", model: "openrouter/z-ai/glm-5.2", reward: 0.0, credit: 0.6)
+      store_result(store, trial: "a__3", model: "openrouter/z-ai/glm-5.2", reward: 0.6)
       store_result(store, trial: "b__4", task: "b", model: "openrouter/z-ai/glm-5.2", reward: 1.0)
 
       report = Lemans::CLI::Report.load(store)
       lines = report.summary_lines
 
       assert_equal 3, lines.size
-      assert(lines[0..1].any? { it.start_with?("gpt-5.6-luna") && it.include?("1 solved (50%) · credit 0.50") })
-      assert(lines[0..1].any? { it.start_with?("glm-5.2") && it.include?("1 solved (50%) · credit 0.80") })
+      assert(lines[0..1].any? { it.start_with?("gpt-5.6-luna") && it.include?("1 solved (50%) · reward 0.50") })
+      assert(lines[0..1].any? { it.start_with?("glm-5.2") && it.include?("2 solved (100%) · reward 0.80") })
       assert lines.last.start_with?("total")
       # Each task weighs the same: a averages 0.53, b 1.0.
-      assert_includes lines.last, "2 solved (50%) · credit 0.77"
+      assert_includes lines.last, "3 solved (75%) · reward 0.77"
       # The table shows the short name; the CSV keeps the full provenance.
       assert_includes report.to_rows.flatten, "gpt-5.6-luna"
       assert_includes report.to_csv, "openrouter/openai/gpt-5.6-luna"
@@ -221,7 +219,7 @@ class CLIReportTest < Minitest::Test
       assert_equal "1.0", parsed.find { it["trial"] == "hello-world__aaa" }["reward"]
       assert_equal [ "0.0", "0.0001", "0.0" ], parsed.find { it["trial"] == "hello-world__aaa" }.values_at("cost_usd", "estimated_cost_usd", "billed_cost_usd")
       assert_nil parsed.find { it["trial"] == "other-task__ccc" }["billed_cost_usd"]
-      assert_equal "0.4", parsed.find { it["trial"] == "other-task__ccc" }["credit"]
+      assert_equal "0.4", parsed.find { it["trial"] == "other-task__ccc" }["reward"]
     end
   end
 

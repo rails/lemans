@@ -10,7 +10,7 @@ class CLIRegradeTest < Minitest::Test
   TEST_FILE = <<~RUBY
     require "minitest/autorun"
 
-    LemansReport.base_credit = 0.6
+    LemansReport.base_reward = 0.6
 
     class GradedTest < Minitest::Test
       def test_required = assert true
@@ -44,21 +44,20 @@ class CLIRegradeTest < Minitest::Test
           Lemans::CLI.start(%W[regrade --bench #{bench} --task graded --runs-dir #{runs}])
         end
 
-        assert_includes out, "graded__aaaaaaa  reward 0.0 -> 1.0  credit 0.0 -> 0.6  features niceties - -> ✗"
+        assert_includes out, "graded__aaaaaaa  reward 0.0 -> 0.6  features niceties - -> ✗"
         assert_includes out, "graded: 1 re-graded, 0 skipped"
-      assert_includes out, "1 trials: 1 scored, 0 invalid, 1 solved (100%)"
+      assert_includes out, "1 trials: 1 scored, 0 invalid, 1 solved (100%) · reward 0.60"
 
         regraded = store.query(task: "graded").first
 
-        assert_in_delta 1.0, regraded.reward
-        assert_in_delta 0.6, regraded.credit
+        assert_in_delta 0.6, regraded.reward
         assert_equal({ "niceties" => false }, regraded.features)
 
         checks = JSON.parse(store.read_artifact(regraded, "checks.json"))
 
         assert_equal "fail (allowed)", checks["checks"]["GradedTest#test_nice_to_have"]
         assert_empty checks["failures"]
-        assert_equal({ "base_credit" => 0.6, "points" => { "GradedTest#test_nice_to_have" => 2 } }, checks["grading"])
+        assert_equal({ "base_reward" => 0.6, "points" => { "GradedTest#test_nice_to_have" => 2 } }, checks["grading"])
 
         # Nothing changed since: the files stay untouched.
         again, = capture_io { Lemans::CLI.start(%W[regrade --bench #{bench} --task graded --runs-dir #{runs}]) }
@@ -67,6 +66,15 @@ class CLIRegradeTest < Minitest::Test
         assert_includes again, "graded: 0 re-graded, 1 skipped"
       end
     end
+  end
+
+  def test_mapping_from_an_older_checks_file
+    mapping = Lemans::CLI::Regrade::Mapping.from_json(
+      "checks" => { "T#test_required" => "pass", "T#test_extra" => "fail (allowed)" },
+      "grading" => { "base_credit" => 0.6, "points" => { "T#test_extra" => 2 } }
+    )
+
+    assert_equal({ base_reward: 0.6, points: { "T#test_extra" => 2 } }, mapping.grading)
   end
 
   def test_total_steps_are_recorded_on_multistep_runs

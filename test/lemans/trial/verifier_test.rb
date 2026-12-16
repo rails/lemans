@@ -142,6 +142,24 @@ class TrialVerifierTest < Minitest::Test
     assert_in_delta 0.0, verification.reward
   end
 
+  def test_base_reward
+    verify_with = lambda do |reward, base_reward, extra = "pass"|
+      checks = { checks: { "T#test_a" => extra, "T#test_b" => "fail (allowed)" },
+                 grading: { base_reward:, points: { "T#test_a" => 3, "T#test_b" => 1 } } }
+      verify(sandbox(reward:, files: { "/logs/verifier/checks.json" => JSON.generate(checks) })).first.reward
+    end
+
+    assert_in_delta 0.9, verify_with.("1", 0.6)
+    assert_in_delta 0.6, verify_with.("1", 0.6, "fail (allowed)")
+    assert_in_delta 0.0, verify_with.("0", 0.6)
+
+    [ 0, 0.004, 1.5 ].each do |base_reward|
+      error = assert_raises(Lemans::VerifierError) { verify_with.("1", base_reward) }
+
+      assert_equal "base_reward #{base_reward} must be between 0.01 and 1", error.message
+    end
+  end
+
   def test_a_crash_exit_fails_closed_instead_of_reading_as_zero
     error = assert_raises(Lemans::VerifierError) { verify(TestEnvironment.new(crashes: /test\.sh/)) }
 

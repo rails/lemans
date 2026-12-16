@@ -99,18 +99,17 @@ class TrialTest < Minitest::Test
     assert_equal [ "rubygems.org" ], env.fresh_sandboxes.fetch(0).policies.last.hosts
   end
 
-  def test_the_credit_lands_on_the_result_next_to_the_reward
+  def test_the_fractional_reward_lands_on_the_result
     env = TestEnvironment.new(on_command: lambda { |files|
       files["/logs/verifier/reward.txt"] = "1"
       files["/logs/verifier/checks.json"] = JSON.generate(
         checks: { "T#test_extra" => "fail (allowed)", "T#test_bonus" => "pass" },
-        grading: { base_credit: 0.6, points: { "T#test_extra" => 1, "T#test_bonus" => 1 } }
+        grading: { base_reward: 0.6, points: { "T#test_extra" => 1, "T#test_bonus" => 1 } }
       )
     })
     result = run_trial(environment: env)
 
-    assert_in_delta 1.0, result.reward
-    assert_in_delta 0.8, result.credit
+    assert_in_delta 0.8, result.reward
     assert_nil result.features
   end
 
