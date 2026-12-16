@@ -92,16 +92,18 @@ module Lemans
       refuse.("task #{restart.task} is not in the bench") unless task
       refuse.("it is already scored (--allow-scored to restart it anyway)") if restart.scored? && restart_mode != :reverify && !allow_scored
 
+      step = restart.restart_step(restart_mode)
+      refuse.("it never reached a verification") unless step
+      refuse.("step #{step} is outside the current task's range (1..#{task.steps})") unless step.between?(1, task.steps)
+
       case restart_mode
-      when :reverify
-        refuse.("it never reached a verification") unless restart.verified_step
       when :recover
         refuse.("#{restart.agent} cannot recover a session") unless Agents.lookup(restart.agent).recoverable?
 
-        history = task.multistep? ? "agent.result.#{restart.settled_steps + 1}.json" : "agent.result.json"
+        history = task.multistep? ? "agent.result.#{step}.json" : "agent.result.json"
         refuse.("it has no #{history} to recover from") unless store&.read_artifact(restart, history)
-      else
-        refuse.("no step was settled before it failed") if restart.settled_steps.zero?
+      when nil
+        refuse.("no step was settled before it failed") if step == 1
       end
 
       Task.new(restart.model, task, store:, index: restart.index || 1, restart_from: restart, restart_mode:)
@@ -114,7 +116,7 @@ module Lemans
           run.agent == config.agent_name &&
           run.profile_digest == task.config.digest &&
           run.task_digest == task.digest &&
-          run.scored?
+          run.scored? && !run.reward.nil?
       end
     end
 

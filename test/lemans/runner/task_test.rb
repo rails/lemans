@@ -60,6 +60,34 @@ class RunnerTaskTest < Minitest::Test
     end
   end
 
+  def test_aborted_reverification
+    config = load_config.tap { it.load_options(agent: "oracle") }
+    source = Lemans::Result.from_task(load_task(config))
+    %i[agent verifier].each do |phase|
+      source.phase_started(phase)
+      source.phase_finished(phase)
+    end
+    source.completed!(:completed, Lemans::Result::Usage.zero.with(steps: 3))
+    source.failed!(:verifier_error, "lost sandbox")
+
+    [ Lemans::ConfigError.new("bad configuration"), Lemans::Runner::Shutdown.new ].each do |error|
+      Dir.mktmpdir do |dir|
+        store = Lemans::Stores::FS.new(dir)
+        store.save_artifact(source, "original patch", path: "agent.patch")
+        task = Lemans::Runner.new(config, config.tasks, store:, restarts: [ source ], restart_mode: :reverify).attempts.first
+        raised = assert_raises(error.class) { Lemans::Environments.stub(:build, ->(*, **) { raise error }) { task.run } }
+        saved = store.fetch.first
+
+        assert_same error, raised
+        assert_equal :cancelled, saved.status
+        assert_equal error.message, saved.detail
+        assert_equal source.usage, saved.usage
+        assert_equal "original patch", store.read_artifact(saved, "agent.patch")
+        assert_equal 1, Lemans::Runner.new(config, config.tasks, store:, resume: true).attempts.size
+      end
+    end
+  end
+
   def test_an_invalid_trial_still_leaves_a_result
     Dir.mktmpdir do |runs_dir|
       config = load_config

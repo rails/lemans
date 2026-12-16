@@ -299,7 +299,7 @@ module Lemans
     def restart_step
       return 1 unless restart_from
 
-      @restart_step ||= restart_mode == :reverify ? restart_from.verified_step : restart_from.settled_steps + 1
+      @restart_step ||= restart_from.restart_step(restart_mode)
     end
 
     def restart!
