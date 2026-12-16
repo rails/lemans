@@ -54,6 +54,14 @@ class MiniswenAdapterTest < Minitest::Test
     assert_equal "system", trajectory["steps"].first["source"]
   end
 
+  def test_a_sandbox_lost_before_the_first_model_call_cost_nothing
+    agent, task = build_agent
+    response = agent.run(task, TestEnvironment.new(fails: /uname/))
+
+    assert_predicate response.outcome, :agent_error?
+    assert_equal Lemans::Result::Usage.zero, response.usage
+  end
+
   def test_the_raw_result_is_the_history_a_recovery_continues_from
     agent, task = build_agent("ls /app")
     profile = agent.profile.dup
