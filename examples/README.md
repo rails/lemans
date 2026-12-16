@@ -16,6 +16,12 @@ lemans -r "$(gem contents lemans --show-install-dir)/examples/apple-container.rb
 
 - [Apple Container](apple-container.rb) runs local Linux microVMs on macOS.
 
+## Running adapters with `lemans-remote`
+
+For `lemans-remote run` and `lemans-remote restart`, pass `-r` the adapter path from the same checkout or gem as the launcher. `lemans-remote provision` installs the matching published version of lemans from RubyGems. The Daytona image uses the adapters and helpers from that release, so local edits to bundled adapters have no effect on remote runs.
+
+The launcher uploads external plugins as individual files and leaves local login files on your machine.
+
 ## Agents
 
 ```sh

@@ -110,7 +110,13 @@ module LemansRemote # :nodoc: all
 
   def self.client = Daytona.client
 
-  def self.remote_require(path) = "#{REMOTE_REQUIRES_DIR}/#{File.basename(path)}"
+  def self.bundled?(path) = path.start_with?("#{ROOT}/examples/")
+
+  def self.remote_require(path)
+    return path.sub(ROOT, "/opt/lemans") if bundled?(path)
+
+    "#{REMOTE_REQUIRES_DIR}/#{File.basename(path)}"
+  end
 
   def self.require_args(paths) = paths.flat_map { [ "--require", remote_require(it) ] }
 
@@ -661,9 +667,12 @@ module LemansRemote # :nodoc: all
     end
 
     def upload_requires(sandbox)
-      say :upload, @requires.join(", ")
+      uploads = @requires.reject { LemansRemote.bundled?(it) }
+      return if uploads.empty?
+
+      say :upload, uploads.join(", ")
       exec!(sandbox, "mkdir -p #{REMOTE_REQUIRES_DIR}")
-      @requires.each { upload_blob(sandbox, File.read(it), LemansRemote.remote_require(it)) }
+      uploads.each { upload_blob(sandbox, File.read(it), LemansRemote.remote_require(it)) }
     end
 
     def upload_sources(sandbox)
