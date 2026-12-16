@@ -366,7 +366,7 @@ module Miniswen
     def next_actions
       response = complete(@messages)
       @steps += 1
-      @totals.each_key { @totals[it] = @totals[it] && response[it] && @totals[it] + response[it] }
+      @totals.each_key { @totals[it] = sum(@totals[it], response[it]) }
       track_cost(response)
 
       entry = { role: "assistant", timestamp: Time.now.utc.iso8601, content: response[:content].to_s,
@@ -405,15 +405,18 @@ module Miniswen
     # An unpriced completion under a cost ceiling is fatal on the spot: only failing fast stops
     # the spend. Without a ceiling, unknown cost is just a fact to report.
     def track_cost(response)
-      billed_cost_usd = response[:billed_cost_usd]
-      estimated_cost_usd = response[:estimated_cost_usd]
-      cost = billed_cost_usd || estimated_cost_usd
-      @estimated_cost = @estimated_cost && estimated_cost_usd && @estimated_cost + estimated_cost_usd
-      @billed_cost = @billed_cost && billed_cost_usd && @billed_cost + billed_cost_usd
-      @cost = @cost && cost && @cost + cost
+      cost = response[:billed_cost_usd] || response[:estimated_cost_usd]
+      @estimated_cost = sum(@estimated_cost, response[:estimated_cost_usd])
+      @billed_cost = sum(@billed_cost, response[:billed_cost_usd])
+      @cost = sum(@cost, cost)
       if max_cost && cost.nil?
         raise AccountingError, "#{@model} returned an unpriced completion; cost_limit cannot be enforced"
       end
+    end
+
+    # One unknown count or cost makes the total unknown.
+    def sum(left, right)
+      left + right if left && right
     end
 
     def actions_error(tool_calls)
@@ -607,13 +610,6 @@ module Miniswen
       raise InfrastructureError, "miniswen: #{@model} returned an empty completion" if response.nil?
 
       tokens = response.tokens
-      if local?
-        estimated_cost_usd = 0.0
-      elsif info && tokens.input && tokens.output
-        # OpenRouter's catalog price may already include a promotion. RubyLLM doesn't
-        # expose the discount, so the estimate can be below the regular price.
-        estimated_cost_usd = response.cost(model: info).total
-      end
       {
         content: response.content.to_s,
         thinking: response.thinking&.text,
@@ -630,10 +626,21 @@ module Miniswen
         cached_tokens: (tokens.cache_read.to_i if tokens.input),
         cache_write_tokens: tokens.cache_write,
         thinking_tokens: tokens.thinking,
-        estimated_cost_usd:,
+        estimated_cost_usd: estimate_cost(response),
         billed_cost_usd: tokens.reported_cost,
         provider: response.raw&.body&.dig("provider")
       }
+    end
+
+    # OpenRouter's catalog price may already include a promotion. RubyLLM doesn't
+    # expose the discount, so the estimate can be below the regular price.
+    def estimate_cost(response)
+      return 0.0 if local?
+
+      tokens = response.tokens
+      return unless info && tokens.input && tokens.output
+
+      response.cost(model: info).total
     end
 
     def tool_calls_from(response)

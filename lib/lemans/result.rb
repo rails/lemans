@@ -55,16 +55,7 @@ module Lemans
       def as_json(**) = to_h
 
       # A multistep trial's totals; an unknown count or cost in any step makes the sum unknown.
-      def +(other)
-        self.class.new(
-          input_tokens: sum(input_tokens, other&.input_tokens),
-          output_tokens: sum(output_tokens, other&.output_tokens),
-          cached_tokens: sum(cached_tokens, other&.cached_tokens),
-          steps: sum(steps, other&.steps),
-          estimated_cost_usd: sum(estimated_cost_usd, other&.estimated_cost_usd),
-          billed_cost_usd: sum(billed_cost_usd, other&.billed_cost_usd)
-        )
-      end
+      def +(other) = self.class.new(**members.to_h { [ it, sum(public_send(it), other&.public_send(it)) ] })
 
       private def sum(left, right)
         left + right if left && right
@@ -72,9 +63,7 @@ module Lemans
 
       def self.unknown = new(**members.to_h { [ it, nil ] })
 
-      def self.zero
-        new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, estimated_cost_usd: 0.0, billed_cost_usd: 0.0)
-      end
+      def self.zero = new(**members.to_h { [ it, 0 ] })
 
       def self.from_json(data)
         new(
