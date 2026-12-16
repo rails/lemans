@@ -10,7 +10,7 @@ module Lemans
       # task, agent, model — "task-model" reads as two columns.
       class Aggregate
         KEYS = %i[task agent model].freeze
-        METRICS = (%i[score credit features] + DURATION_COLUMNS + USAGE_COLUMNS).freeze
+        METRICS = (%i[solved reward features] + DURATION_COLUMNS + USAGE_COLUMNS).freeze
 
         attr_reader :report, :keys
 
@@ -53,7 +53,7 @@ module Lemans
         end
 
         def to_csv
-          columns = keys + %i[solved attempts credit features_passed features_total] + DURATION_COLUMNS + USAGE_COLUMNS
+          columns = keys + %i[solved attempts reward features_passed features_total] + DURATION_COLUMNS + USAGE_COLUMNS
           CSV.generate do |csv|
             csv << columns + report.shown_feature_columns
             @groups.each do |group|
@@ -73,7 +73,7 @@ module Lemans
           elsif keys.include?(column) then group[column].to_s
           elsif report.feature_columns.include?(column) then group[column] && Rational(*group[column])
           elsif column == :features then group[:features_total] && Rational(group[:features_passed], group[:features_total])
-          elsif column == :score then [ Rational(group[:solved], group[:attempts]), group[:attempts] ]
+          elsif column == :solved then [ Rational(group[:solved], group[:attempts]), group[:attempts] ]
           else group[column]
           end
         end
@@ -85,7 +85,7 @@ module Lemans
           keys.zip(values).to_h.merge(
             solved: Report.tally(group)[:solved],
             attempts: group.size,
-            credit: mean(task_means(tasks, :credit)),
+            reward: mean(task_means(tasks, :reward)),
             **DURATION_COLUMNS.to_h { |column| [ column, median(task_means(tasks, column)) ] },
             **USAGE_COLUMNS.to_h { |column| [ column, mean(task_means(tasks, column)) ] },
             **features_sum(group),
@@ -111,8 +111,8 @@ module Lemans
 
         def cell(metric, group)
           case metric
-          when :score then "#{group[:solved]}/#{group[:attempts]}"
-          when :credit then mean_display(group[:credit], 2)
+          when :solved then "#{group[:solved]}/#{group[:attempts]}"
+          when :reward then Report.reward_display(group[:reward])
           when :features then group[:features_total] ? "#{group[:features_passed]}/#{group[:features_total]}" : "-"
           when *DURATION_COLUMNS then Report.duration_display(group[metric])
           when *COST_COLUMNS then Report.cost_display(group[metric])

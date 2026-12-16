@@ -83,11 +83,11 @@ module LemansReport
 
     def grading
       prior = existing.fetch("grading", {})
-      base_credit = LemansReport.base_credit || prior["base_credit"]
+      base_reward = LemansReport.base_reward || prior["base_reward"]
       points = prior.fetch("points", {}).merge(LemansReport.points).sort.to_h
-      return if base_credit.nil? && points.empty?
+      return if base_reward.nil? && points.empty?
 
-      { base_credit:, points: }.compact
+      { base_reward:, points: }.compact
     end
 
     def existing

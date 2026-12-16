@@ -211,7 +211,7 @@ module Lemans
       say ""
       say_status :report, "collecting results from #{runs_dir}", :cyan
       print_report Report.load(store, names: tasks.map(&:name))
-    rescue ConfigError => e
+    rescue ConfigError, VerifierError => e
       raise Thor::Error, "lemans: #{e.message}"
     end
 
@@ -226,7 +226,7 @@ module Lemans
     option :aggregate, aliases: "-A", banner: "COLUMNS", lazy_default: "task-model",
                        desc: "Group results by 1-3 dash-joined columns (task, agent, model)"
     option :sort, aliases: "-S", banner: "COLUMNS",
-                  desc: "Sort by dash-joined columns, e.g. score-credit (numbers high to low, names A-Z; ^column reverses)"
+                  desc: "Sort by dash-joined columns, e.g. solved-reward (numbers high to low, names A-Z; ^column reverses)"
     option :skip_invalid, type: :boolean, default: false, desc: "Leave out trials with an invalid outcome"
     option :show_features, type: :boolean, default: false, desc: "Add a feat:<name> column per tracked feature"
     option :show_columns, banner: "COLUMNS", desc: "Add dash-joined columns to the table, e.g. billed_cost-cached_tokens-agent_time"
@@ -294,15 +294,15 @@ module Lemans
     end
 
     def grade_change(change)
-      grades = %i[reward credit].map { |grade| "#{grade} #{change[grade].map(&:inspect).join(" -> ")}" }
+      reward = "reward #{change.reward.map(&:inspect).join(" -> ")}"
       before, after = change.features
-      return grades.join("  ") if before == after
+      return reward if before == after
 
       features = (before.to_h.keys | after.to_h.keys).sort.filter_map do |name|
         was, now = [ before, after ].map { feature_mark(it&.fetch(name, nil)) }
         "#{name} #{was} -> #{now}" if was != now
       end
-      [ *grades, "features #{features.join(", ")}" ].join("  ")
+      "#{reward}  features #{features.join(", ")}"
     end
 
     def feature_mark(passed) = { true => "✓", false => "✗" }.fetch(passed, "-")

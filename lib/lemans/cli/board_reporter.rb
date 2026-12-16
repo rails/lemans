@@ -125,7 +125,7 @@ module Lemans
         when :running then FRAMES[@frame % FRAMES.size]
         else
           if !state.scored? then "#{RED}!#{RESET}"
-          elsif state.reward.to_f >= 1.0 then "#{GREEN}✔#{RESET}"
+          elsif state.solved? then "#{GREEN}✔#{RESET}"
           else "#{YELLOW}✘#{RESET}"
           end
         end

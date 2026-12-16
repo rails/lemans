@@ -144,7 +144,7 @@ module Lemans
     attr_reader :phases, :steps
 
     # outcome-related attributes (we use setter-like methods, not accessors)
-    attr_reader :reward, :credit, :features, :outcome, :usage
+    attr_reader :reward, :features, :outcome, :usage
 
     def initialize(task:, agent:, model:, id: nil, index: nil,
                    profile_digest: nil, task_digest: nil, revision: nil)
@@ -195,6 +195,8 @@ module Lemans
 
     def invalid? = outcome.invalid?
 
+    def solved? = reward.to_f.positive?
+
     def duration
       @duration || (finished_at && started_at && (finished_at - started_at).round(1))
     end
@@ -214,9 +216,8 @@ module Lemans
       completed!(outcome, aggregate_usage)
     end
 
-    def graded!(reward, credit: reward, features: nil)
+    def graded!(reward, features: nil)
       @reward = reward
-      @credit = credit
       @features = features
       self
     end
@@ -229,7 +230,6 @@ module Lemans
       @usage = aggregate_usage + usage if usage
       @outcome = Outcome.new(reason, detail)
       @reward = nil
-      @credit = nil
       @features = nil
       self
     end
@@ -283,7 +283,7 @@ module Lemans
         lemans_version: VERSION,
         tags:, metadata:, phases: phases.map(&:as_json),
         steps: steps&.map(&:as_json), total_steps:,
-        reward:, credit:, features:, outcome: outcome.as_json, usage: usage.as_json, duration:,
+        reward:, features:, outcome: outcome.as_json, usage: usage.as_json, duration:,
         started_at: started_at&.iso8601(6),
         finished_at: finished_at&.iso8601(6)
       }.compact
@@ -321,8 +321,8 @@ module Lemans
         end
 
         unless data[:reward].nil?
-          result.graded!(data[:reward], credit: data[:credit] || data[:reward],
-                                        features: data[:features]&.transform_keys(&:to_s))
+          # 1.x releases kept the fractional grade apart, as `credit:`.
+          result.graded!(data[:credit] || data[:reward], features: data[:features]&.transform_keys(&:to_s))
         end
         result
       end
