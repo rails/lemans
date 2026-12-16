@@ -25,7 +25,7 @@ class CLIReportTest < Minitest::Test
   def with_store
     Dir.mktmpdir do |runs_dir|
       store = Lemans::Stores::FS.new(runs_dir)
-      store_result(store, trial: "hello-world__aaa", reward: 1.0, tags: %w[infra],
+      store_result(store, trial: "hello-world__aaa", reward: 1.0, billed_cost_usd: 0.0, tags: %w[infra],
                           metadata: { "category" => "full-features", "app" => "campfire" })
       store_result(store, trial: "hello-world__bbb", reward: nil, outcome: :environment_error,
                           detail: "the daemon is down", cost: nil, tokens: nil)
@@ -40,21 +40,22 @@ class CLIReportTest < Minitest::Test
       report = Lemans::CLI::Report.load(store)
       rows = report.to_rows
 
-      assert_equal %w[task agent model reward credit outcome cost_usd steps tokens duration trial], rows.first
+      assert_equal %w[task agent model reward credit outcome cost tokens steps time trial], rows.first
       assert_includes rows.flatten, "hello-world__aaa"
 
       solved = rows.find { it.include?("hello-world__aaa") }
 
-      # Tokens sum input and output, leaving cache reads out.
+      # Tokens sum the whole prompt and completion.
       assert_equal "1.0K", solved[rows.first.index("tokens")]
       assert_equal "1", solved[rows.first.index("credit")]
-      assert_equal "10s", solved[rows.first.index("duration")]
-      assert_equal "$0.0001", solved[rows.first.index("cost_usd")]
+      assert_equal "10s", solved[rows.first.index("time")]
+      assert_equal "$0", solved[rows.first.index("cost")]
 
       partial = rows.find { it.include?("other-task__ccc") }
 
       assert_equal "0", partial[rows.first.index("reward")]
       assert_equal "0.4", partial[rows.first.index("credit")]
+      assert_equal "$0.0001", partial[rows.first.index("cost")]
 
       invalid = rows.find { it.include?("hello-world__bbb") }
 
@@ -63,6 +64,7 @@ class CLIReportTest < Minitest::Test
       assert_equal "-", invalid[rows.first.index("reward")]
       assert_equal "-", invalid[rows.first.index("credit")]
       assert_equal "-", invalid[rows.first.index("tokens")]
+      assert_equal "-", invalid[rows.first.index("cost")]
       assert_includes report.summary_lines.join("\n"), "3 trials: 2 scored, 1 invalid, 1 solved (50%) · credit 0.70"
     end
   end
@@ -80,6 +82,57 @@ class CLIReportTest < Minitest::Test
       assert_nil rows.fetch("hello-world__unk")[:cost_usd]
       assert_nil rows.fetch("hello-world__unk")[:tokens]
     end
+  end
+
+  def test_token_and_duration_details
+    result = Lemans::Result.new(task: "multistep", agent: "miniswen", model: "test")
+    result.completed!(:completed, Lemans::Result::Usage.zero.with(input_tokens: 1200, cached_tokens: 0, output_tokens: nil))
+    start = Time.utc(2026, 8, 11)
+    { environment_setup: 0, "agent.1": 60.2, "verifier.1": 3, "agent.2": 1.1 }.each do |name, seconds|
+      result.phase_started(name, start)
+      result.phase_finished(name, start + seconds)
+      start += seconds + 1
+    end
+    result.phase_started(:"verifier.2", start)
+    row = Lemans::CLI::Report.row_from(result)
+    tokens = %w[input_tokens cached_tokens output_tokens]
+    times = %w[env_setup_time agent_time verifier_time]
+    token_headers, token_cells = Lemans::CLI::Report.new([ row ], show_columns: tokens.join("-")).to_rows
+    time_headers, time_cells = Lemans::CLI::Report.new([ row ], show_columns: times.join("-")).to_rows
+    csv = CSV.parse(Lemans::CLI::Report.new([ row ]).to_csv, headers: true).first
+
+    mixed = Lemans::CLI::Report.new([ row ], show_columns: "estimated_cost-cached_tokens-agent_time",
+                                    hide_columns: "cached_tokens")
+    assert_equal %w[estimated_cost agent_time], mixed.to_rows.first & (%w[estimated_cost billed_cost] + tokens + times)
+    assert_empty token_headers & times
+    assert_empty time_headers & tokens
+    assert_equal %w[1.2K 0 -], token_cells.values_at(*tokens.map { token_headers.index(it) })
+    assert_equal [ "0s", "1m 1s", "-" ], time_cells.values_at(*times.map { time_headers.index(it) })
+    assert_equal [ "1200", "0", nil, "0.0", "61.3", nil ], csv.values_at(*tokens, "environment_setup_duration", "agent_duration", "verifier_duration")
+  end
+
+  def test_unknown_show_columns
+    rows = [ { task: "a-task", trial: "a-task__a", reward: 1.0 } ]
+    error = assert_raises(Lemans::ConfigError) { Lemans::CLI::Report.new(rows, show_columns: "agent_time-agent_tiem").to_rows }
+
+    assert_includes error.message, '--show-columns: unknown column in "agent_time-agent_tiem" (try task, agent, model'
+    assert_includes error.message, "env_setup_time, agent_time, verifier_time"
+    assert_raises(Lemans::ConfigError) { Lemans::CLI::Report.new(rows, show_columns: "score").to_rows }
+    assert_equal Lemans::CLI::Report.new(rows).to_rows, Lemans::CLI::Report.new(rows, show_columns: "").to_rows
+  end
+
+  def test_cache_ratio
+    result = Lemans::Result.new(task: "hello-world", agent: "miniswen", model: "test")
+    rows = [ [ 3, 1 ], [ 4, 0 ], [ 0, 0 ], [ nil, 1 ], [ 4, nil ] ].map do |input, cached|
+      result.completed!(:completed, Lemans::Result::Usage.zero.with(input_tokens: input, cached_tokens: cached))
+      Lemans::CLI::Report.row_from(result)
+    end
+    details = Lemans::CLI::Report.new(rows, show_columns: "cache_ratio")
+    headers, *cells = details.to_rows
+
+    refute_includes Lemans::CLI::Report.new(rows).to_rows.first, "cache_ratio"
+    assert_equal %w[33.3% 0.0% - - -], cells.map { it[headers.index("cache_ratio")] }
+    assert_equal [ 1.0 / 3, 0.0, nil, nil, nil ], CSV.parse(details.to_csv, headers: true).map { |row| row["cache_ratio"]&.to_f }
   end
 
   def test_the_credit_column_appears_only_once_a_credit_differs_from_its_reward
@@ -166,6 +219,8 @@ class CLIReportTest < Minitest::Test
       assert_equal "the daemon is down", parsed.find { it["trial"] == "hello-world__bbb" }["detail"]
       assert_nil parsed.find { it["trial"] == "hello-world__bbb" }["reward"]
       assert_equal "1.0", parsed.find { it["trial"] == "hello-world__aaa" }["reward"]
+      assert_equal [ "0.0", "0.0001", "0.0" ], parsed.find { it["trial"] == "hello-world__aaa" }.values_at("cost_usd", "estimated_cost_usd", "billed_cost_usd")
+      assert_nil parsed.find { it["trial"] == "other-task__ccc" }["billed_cost_usd"]
       assert_equal "0.4", parsed.find { it["trial"] == "other-task__ccc" }["credit"]
     end
   end
@@ -203,18 +258,17 @@ class CLIReportTest < Minitest::Test
     assert_equal %w[1 3 2 4], trials.("feat:auto-join-^cost_usd")
   end
 
-  def test_the_progress_column_appears_only_for_multistep_trials
+  def test_the_progress_column_appears_only_on_request
     with_store do |store|
-      report = Lemans::CLI::Report.load(store)
-
-      refute_includes report.to_rows.first, "progress"
-
-      rows = report.rows + [
+      rows = Lemans::CLI::Report.load(store).rows + [
         { task: "ms-task", trial: "ms-task__a", completed_steps: 2, total_steps: 5 },
         { task: "ms-task", trial: "ms-task__b", completed_steps: 5, total_steps: 5 },
         { task: "ms-task", trial: "ms-task__c", completed_steps: 1, total_steps: nil }
       ]
-      report = Lemans::CLI::Report.new(rows).order_by!("progress")
+
+      refute_includes Lemans::CLI::Report.new(rows).to_rows.first, "progress"
+
+      report = Lemans::CLI::Report.new(rows, show_columns: "progress").order_by!("progress")
       table = report.to_rows
       column = table.first.index("progress")
 
@@ -277,7 +331,7 @@ class CLIReportTest < Minitest::Test
     rows = [ { task: "a-task", trial: "a-task__a", reward: 1.0, features: { "auto-join" => true } } ]
     report = Lemans::CLI::Report.new(rows, show_features: true, hide_columns: "steps-tokens-nope-feat:auto-join--trial-^")
 
-    assert_equal %w[task agent model reward features outcome cost_usd duration], report.to_rows.first
+    assert_equal %w[task agent model reward outcome cost time features], report.to_rows.first
     assert_includes report.to_csv.lines.first, "tokens"
     assert_includes Lemans::CLI::Report.new(rows, hide_columns: "").to_rows.first, "trial"
   end
@@ -310,6 +364,31 @@ class CLIReportTest < Minitest::Test
     end
   end
 
+  def test_summary_with_missing_prices
+    Dir.mktmpdir do |dir|
+      store = Lemans::Stores::FS.new(dir)
+      store_result(store, trial: "a__1", task: "a", cost: nil)
+      assert_nil Lemans::CLI::Report.load(store).summary[:estimated_cost_usd]
+
+      store_result(store, trial: "d__1", task: "d", cost: 0.40)
+      store_result(store, trial: "b__1", task: "b", cost: 0.25, billed_cost_usd: 0.10)
+      store_result(store, trial: "c__1", task: "c", cost: 0.50, billed_cost_usd: 0.0)
+      report = Lemans::CLI::Report.load(store, skip_invalid: true)
+
+      assert_in_delta 0.50, report.summary[:cost_usd]
+      assert_in_delta 1.15, report.summary[:estimated_cost_usd]
+      assert_in_delta 0.10, report.summary[:billed_cost_usd]
+      assert_equal [ "4 trials: 4 scored, 0 invalid, 4 solved (100%) · $0.5000" ], report.summary_lines
+
+      details = Lemans::CLI::Report.load(store, show_columns: "estimated_cost-billed_cost")
+      headers, *rows = details.order_by!("billed_cost-^estimated_cost").to_rows
+      costs = %w[cost estimated_cost billed_cost]
+      assert_equal costs, headers.grep(/cost/)
+      assert_equal %w[$0.1 $0.25 $0.1], rows.first.values_at(*costs.map { headers.index(it) })
+      assert_includes details.summary_lines.last, "$0.5000 · estimated $1.1500 · billed $0.1000"
+    end
+  end
+
   def test_a_store_holding_only_unreadable_results_is_not_empty
     Dir.mktmpdir do |runs_dir|
       store = Lemans::Stores::FS.new(runs_dir)
@@ -320,7 +399,7 @@ class CLIReportTest < Minitest::Test
       report = Lemans::CLI::Report.load(store)
 
       refute_predicate report, :empty?
-      assert_equal [ "0 trials: 0 scored, 0 invalid, 0 solved · $0.0000 · 1 unreadable result(s) skipped" ],
+      assert_equal [ "0 trials: 0 scored, 0 invalid, 0 solved · cost unknown · 1 unreadable result(s) skipped" ],
                    report.summary_lines
     end
   end
