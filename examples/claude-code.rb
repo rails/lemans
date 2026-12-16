@@ -91,11 +91,14 @@ class ClaudeCodeAgent < Lemans::Agent
     trajectory = Trajectory.new(raw)
     new_responses = trajectory.root_message_ids - prior.trajectory.root_message_ids if prior
 
-    if !report
+    recorded = trajectory.steps.any? { !it.dig(:extra, :is_sidechain) }
+    if !report && finished.exit_code == 124 && recorded
+      status = :agent_timeout
+    elsif !report
       error = "claude-code: no result (exit #{finished.exit_code}): #{output.grep(String).last(20).join.strip}"
     elsif (report["is_error"] && report["subtype"] == "success") || !OUTCOMES.key?(report["subtype"])
       error = report["result"] || report["subtype"] || "claude-code: missing result subtype"
-    elsif trajectory.steps.none? { !it.dig(:extra, :is_sidechain) }
+    elsif !recorded
       error = "claude-code: no native session transcript for #{id}"
     elsif prior && report["subtype"] == "success" && (report["session_id"] != id || new_responses.empty?)
       error = "claude-code: no new assistant response in the recovered session"

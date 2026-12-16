@@ -71,11 +71,13 @@ class AntigravityAgent < Lemans::Agent
 
     if prior && reported_id && reported_id != id
       error = "antigravity: resumed a different conversation"
+    elsif !report && finished.exit_code == 124 && reported_id
+      status = :agent_timeout
     elsif !(init && report && report["status"] == "SUCCESS" && report["conversation_id"] == id)
       diagnostic = report&.fetch("error", nil) || output.grep(String).last(20).join.strip
       error = "antigravity: no successful result (exit #{finished.exit_code}): #{diagnostic}"
     end
-    response_for(raw, error:, prior:)
+    response_for(raw, status: status || :completed, error:, prior:)
   ensure
     session&.close
   end
