@@ -32,7 +32,6 @@ class TaskDefinitionTest < Minitest::Test
 
     assert_equal "hello-world", task.name
     assert_equal "Prove the harness end to end", task.description
-    assert_equal :easy, task.difficulty
     assert_equal [ "infrastructure" ], task.tags
     assert_equal "infrastructure", task.metadata["category"]
     assert_match(/\A[0-9a-f]{16}\z/, task.digest)
@@ -47,7 +46,6 @@ class TaskDefinitionTest < Minitest::Test
 
       assert_equal "minimal", task.name
       assert_equal "Fix it.\n", task.instruction
-      assert_equal :easy, task.difficulty
       assert_empty task.tags
       assert_empty task.metadata
     end

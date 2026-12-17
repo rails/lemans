@@ -1,6 +1,5 @@
 ---
 description: Prove the harness end to end
-difficulty: easy
 tags: [infrastructure]
 metadata:
   category: infrastructure
