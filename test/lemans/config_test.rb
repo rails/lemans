@@ -23,8 +23,31 @@ class ConfigTest < Minitest::Test
     assert_equal "miniswen", config.agent_name
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
-    assert_equal "daytona", config.backend
     assert_empty config.tasks
+  end
+
+  def test_backend_precedence
+    assert_equal "docker", Lemans::Config.new.backend
+
+    environment = Lemans::Config::Environment.from_config("backend" => "bench-backend")
+    config = Lemans::Config.new(environment:)
+    assert_equal "bench-backend", config.backend
+
+    config.load_options(backend: "cli-backend")
+    assert_equal "cli-backend", config.backend
+  end
+
+  def test_remote_revision
+    previous = ENV["COMMIT_SHA"]
+    [ true, false ].each do |dirty|
+      revision = Lemans::Config::Revision.new("abc123", dirty)
+      ENV["COMMIT_SHA"] = revision.to_env
+
+      assert_equal revision.as_json, Lemans::Config.new.revision.as_json
+    end
+    assert_nil Lemans::Config::Revision.new.to_env
+  ensure
+    ENV["COMMIT_SHA"] = previous
   end
 
   def test_tasks

@@ -49,7 +49,7 @@ module Lemans
         @image = nil
         @dockerfile = nil
         @profiles = {}
-        @backend = "daytona"
+        @backend = "docker"
         @workdir = "/app"
         @resources = Resources.new(cpus: 2, memory: 2048, storage: 5120)
         @build_timeout = 10 * 60
