@@ -74,6 +74,13 @@ class CLITest < Minitest::Test
     end
   end
 
+  def test_tasks
+    out, = capture_io { Lemans::CLI.start([ "tasks", "--bench", BenchFixture::ROOT.to_s ]) }
+
+    assert_equal %w[task tags description], out.lines.first.split
+    assert_equal %w[hello-world infrastructure Prove the harness end to end], out.lines.last.split
+  end
+
   def test_run_needs_a_model
     with_task_dir("sample") do |task_dir|
       bench = task_dir.parent
