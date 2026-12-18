@@ -14,11 +14,12 @@ class AntigravityAgent < Lemans::Agent
   def initialize(...)
     super
 
-    @auth_file = File.expand_path(ENV.fetch("LEMANS_ANTIGRAVITY_AUTH_FILE", "~/.gemini/antigravity-cli/antigravity-oauth-token"))
-    @api_key = ENV["GEMINI_API_KEY"] unless File.file?(@auth_file)
-    unless File.file?(@auth_file) || !@api_key.to_s.empty?
-      raise Lemans::ConfigError, "antigravity: sign in with agy on the host or export GEMINI_API_KEY"
+    @auth_file = auth_files.find { File.file?(it) }
+    unless @auth_file
+      @api_key = ENV["GEMINI_API_KEY"]
+      raise Lemans::ConfigError, "antigravity: sign in with agy on the host or export GEMINI_API_KEY" if @api_key.to_s.empty?
     end
+
     limits = []
     limits << "agent.step_limit" if profile.step_limit&.positive?
     limits << "agent.exec_timeout" if profile.exec_timeout&.positive?
@@ -48,7 +49,7 @@ class AntigravityAgent < Lemans::Agent
     session = Session.new(environment)
     settings = { allowNonWorkspaceAccess: true }
     settings[:modelProvider] = "gemini" if @api_key
-    session.prepare(@api_key ? nil : @auth_file, settings, prior:)
+    session.prepare(@auth_file, settings, prior:)
     env = { "AGY_CLI_DISABLE_AUTO_UPDATE" => "true", "GEMINI_API_KEY" => @api_key }.compact
     finished = environment.exec(command_for(task, prior&.fetch("conversation_id")), timeout: remaining, env:)
     finished.open_output(&log_collector)
@@ -83,6 +84,14 @@ class AntigravityAgent < Lemans::Agent
   end
 
   private
+
+  def auth_files
+    override = ENV["LEMANS_ANTIGRAVITY_AUTH_FILE"]
+    return [ File.expand_path(override) ] if override
+
+    token = File.join(Dir.home, ".gemini/antigravity-cli/antigravity-oauth-token")
+    [ "#{token}-unified", token ]
+  end
 
   def command_for(task, id)
     prompt = id ? "Continue the interrupted task. The saved workspace patch has been applied. Recreate any missing local state you need." : task.instruction

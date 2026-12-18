@@ -12,8 +12,31 @@ class AntigravityTest < Minitest::Test
     @profile = Lemans::Config::Agent.new("antigravity", "gemini#high")
     @profile.step_limit = @profile.exec_timeout = 0
     @profile.timeout = 90
-    @agent = build_agent("/does-not-exist")
+    @agent = build_agent("LEMANS_ANTIGRAVITY_AUTH_FILE" => "/does-not-exist", "GEMINI_API_KEY" => "test-key")
     @task = load_task
+  end
+
+  def test_host_login
+    Dir.mktmpdir do |home|
+      config = File.join(home, ".gemini/antigravity-cli")
+      FileUtils.mkdir_p(config)
+      legacy = File.join(config, "antigravity-oauth-token")
+      unified = "#{legacy}-unified"
+
+      Dir.stub(:home, home) do
+        assert_raises(Lemans::ConfigError) { build_agent }
+        assert_nil uploaded_token("GEMINI_API_KEY" => "test-key")
+
+        File.write(unified, "new")
+        assert_equal unified, uploaded_token
+        File.write(legacy, "old")
+        assert_equal unified, uploaded_token("GEMINI_API_KEY" => "unused")
+        assert_equal legacy, uploaded_token("LEMANS_ANTIGRAVITY_AUTH_FILE" => legacy)
+        File.delete(unified)
+        assert_equal legacy, uploaded_token
+        assert_raises(Lemans::ConfigError) { build_agent("LEMANS_ANTIGRAVITY_AUTH_FILE" => unified) }
+      end
+    end
   end
 
   def test_native_transcript
@@ -192,7 +215,7 @@ class AntigravityTest < Minitest::Test
           assert_nil raw.fetch("billed_cost_usd")
 
           Tempfile.create("agy-oauth") do |file|
-            subscription = build_agent(file.path)
+            subscription = build_agent("LEMANS_ANTIGRAVITY_AUTH_FILE" => file.path)
             subscription.install(@task, env)
             run = subscription.stub(:model_price, { "input" => 1, "output" => 2 }) { subscription.run(@task, env) }
             assert_equal :completed, run.outcome.status
@@ -288,10 +311,14 @@ class AntigravityTest < Minitest::Test
 
   private
 
-  def build_agent(auth_file)
-    ENV.stub(:fetch, ->(key, default) { key == "LEMANS_ANTIGRAVITY_AUTH_FILE" ? auth_file : default }) do
-      ENV.stub(:[], ->(key) { "test-key" if key == "GEMINI_API_KEY" }) { Lemans::Agents.build("antigravity", profile: @profile) }
-    end
+  def build_agent(credentials = {})
+    ENV.stub(:[], credentials.method(:[])) { Lemans::Agents.build("antigravity", profile: @profile) }
+  end
+
+  def uploaded_token(credentials = {})
+    env = TestEnvironment.new
+    build_agent(credentials).run(@task, env)
+    env.uploads.rassoc("#{AntigravityAgent::Session::CONFIG}/antigravity-oauth-token")&.first
   end
 
   def checkpoint
