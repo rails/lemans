@@ -8,8 +8,8 @@ Gem::Specification.new do |spec|
   spec.authors = [ "Svyatoslav Kryukov", "Artur Petrov", "Vladimir Dementyev" ]
   spec.email = %w[me@skryukov.dev ardecvz@gmail.com dementiev.vm@gmail.com]
 
-  spec.summary = "A Ruby harness for running agent benchmarks"
-  spec.description = "Lemans runs tasks against a coding agent in a sandbox."
+  spec.summary = "A Ruby framework for benchmarking coding agents"
+  spec.description = "lemans runs tasks against a coding agent in a sandbox."
   spec.homepage = "https://github.com/rails/lemans"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4.0"
