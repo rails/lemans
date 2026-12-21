@@ -7,7 +7,9 @@ class MiniswenJailTest < Minitest::Test
   def setup
     @key = ENV.fetch("MINISWEN_TEST_API_KEY", nil)
 
+    skip "requires unshare" unless ENV.fetch("PATH").split(File::PATH_SEPARATOR).any? { File.executable?(File.join(it, "unshare")) }
     skip "needs root" unless Process.uid.zero?
+    skip "requires permission to create namespaces" unless system("unshare", "--mount", "--pid", "--net", "--fork", "true", out: File::NULL, err: File::NULL)
 
     ENV["MINISWEN_TEST_API_KEY"] = "sk"
     @workdir = Dir.mktmpdir("miniswen-jail", "/var/tmp")

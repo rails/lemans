@@ -197,6 +197,8 @@ class MiniswenCLITest < Minitest::Test
   end
 
   def test_a_docker_run_exits_cleanly
+    skip "requires docker" unless ENV.fetch("PATH").split(File::PATH_SEPARATOR).any? { File.executable?(File.join(it, "docker")) }
+
     Dir.mktmpdir do |dir|
       assert_raises(RubyLLM::Test::Errors::NoResponseProvidedError) do
         run_cli("-q", "--no-refresh-registry", "--docker", "c", "--results-path=#{dir}/result.json", "-m", "test", "-p", "task")
