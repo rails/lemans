@@ -1259,6 +1259,46 @@ module LemansRemote # :nodoc: all
       raise Thor::Error, "lemans-remote: #{e.message}"
     end
 
+    desc "prune", "Delete inactive Lemans sandboxes or cached images without touching archived runs"
+    option :sandboxes, type: :boolean, desc: "Remove stopped and failed run, helper and trial sandboxes"
+    option :snapshots, type: :boolean, desc: "Remove benchmark and orchestrator images, including the current image"
+    option :all, type: :boolean, desc: "Select both sandboxes and snapshots"
+    option :dry_run, type: :boolean, desc: "List candidates without deleting anything"
+    option :force, type: :boolean, aliases: "-f", desc: "Skip the confirmation"
+    def prune
+      unless options[:all] || options[:sandboxes] || options[:snapshots]
+        raise Thor::Error, "lemans-remote: pass --sandboxes, --snapshots or --all"
+      end
+
+      targets = prune_targets
+      return say_status :clean, "nothing eligible to prune", :green if targets.empty?
+
+      targets.each { |path, description| say_status :candidate, "#{path}  #{description}", :yellow }
+      if targets.keys.any? { it.start_with?("images/") }
+        say "If you delete the current orchestrator image, run `#{COMMAND} provision` before launching again."
+      end
+      return if options[:dry_run]
+      return unless options[:force] || yes?("Delete these #{targets.size} Lemans resources? [y/N]")
+
+      eligible = prune_targets unless options[:force]
+      failures = 0
+      targets.each do |path, description|
+        if eligible && eligible[path] != description
+          say_status :skipped, "#{path} no longer eligible", :yellow
+          next
+        end
+        LemansRemote.client.request(:delete, path)
+        say_status :deleted, path, :green
+      rescue Daytona::Client::Error => e
+        next if e.status == 404
+        failures += 1
+        warn "lemans-remote: could not delete #{path}: #{e.message}"
+      end
+      raise Thor::Error, "lemans-remote: #{failures} deletion(s) failed" if failures.positive?
+    rescue Lemans::ConfigError, Lemans::InfrastructureError => e
+      raise Thor::Error, "lemans-remote: #{e.message}"
+    end
+
     desc "deprovision", "Delete the orchestrator image"
     option :name, desc: "Delete a specific image by name (default: the current orchestrator image)"
     def deprovision
@@ -1279,6 +1319,43 @@ module LemansRemote # :nodoc: all
     end
 
     private
+
+    def prune_targets
+      region = LemansRemote.client.region
+      targets = {}
+      active = false
+      LemansRemote.search("sandboxes").each do |sandbox|
+        next if region && sandbox["region_id"] != region
+        labels = sandbox["labels"] || {}
+        name = if labels[LABEL] == "1"
+          labels[RUN_ID_LABEL] || "orchestrator"
+        elsif labels[HELPER_LABEL] == "1"
+          "vault helper"
+        elsif labels["lemans.task"] && labels["lemans.trial"] && %w[agent verifier].include?(labels["lemans.phase"])
+          "#{labels['lemans.trial']} #{labels['lemans.phase']}"
+        end
+        next unless name
+        unless %w[stopped failed].include?(sandbox["status"])
+          active = true
+          next
+        end
+        next unless options[:all] || options[:sandboxes]
+        targets["sandboxes/#{sandbox.fetch('id')}"] = "#{name} (#{sandbox['status']}, #{sandbox['region_id']})"
+      end
+      return targets unless options[:all] || options[:snapshots]
+      if active
+        say_status :skipped, "keeping snapshots while Lemans sandboxes are active", :yellow
+        return targets
+      end
+
+      LemansRemote.search("images", name_prefix: "lemans-").each do |image|
+        next if region && image["region_id"] != region
+        next unless %w[ready failed].include?(image["status"])
+        next unless image["name"]&.match?(/\Alemans-(?:[0-9a-f]{32}|remote-\d+-\d+-\d+(?:-[a-zA-Z0-9]+)*-[0-9a-f]{12})\z/)
+        targets["images/#{image.fetch('id')}"] = "#{image['name']} (#{image['status']}, #{image['region_id']})"
+      end
+      targets
+    end
 
     def print_status
       rows = Fleet.rows.map { [ it.run_id, it.status, it.started_at || "?", it.state, it.sandbox.id ] }
