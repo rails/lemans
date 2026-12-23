@@ -141,7 +141,7 @@ module Lemans
 
     def start_agent_environment!(saved_patches)
       partial = restart_artifact("agent.patch") if restart_mode == :recover
-      @agent_environment = build_environment("agent")
+      @agent_environment = build_environment("agent", env: agent.env)
       start_environment!(agent_environment)
 
       # Seal the git state to collect the agent's patches later
@@ -150,7 +150,18 @@ module Lemans
       agent_patch.replay!(saved_patches, partial) if restart_from
 
       agent.install(task, agent_environment)
+      configure_agent!
       agent_environment.switch_network_policy!(config.agent.environment.network)
+    end
+
+    def configure_agent!
+      setup = config.agent.setup
+      return if setup.empty?
+
+      unchanged = agent_patch.unchanged? do
+        Setup.new(task, files: setup.files, commands: setup.commands).execute!(agent_environment)
+      end
+      raise ConfigError, "agent.setup changed the submitted worktree. Move project changes to top-level setup." unless unchanged
     end
 
     def prepare_verifier_environment!(patches)
@@ -231,12 +242,13 @@ module Lemans
     # No agent step remains, so neither an agent nor its sandbox is needed.
     def verification_only? = restart_mode == :reverify && restart_step == task.steps
 
-    def build_environment(phase)
+    def build_environment(phase, env: {})
       Environments.build(
         config.backend,
         image: task.environment_image,
         resources: task.environment.resources,
         network: task.environment.network,
+        env: env.merge("LEMANS_AGENT" => agent_name),
         build_timeout: task.environment.build_timeout,
         ttl: sandbox_ttl,
         labels: {

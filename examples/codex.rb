@@ -7,9 +7,10 @@ require "tempfile"
 class CodexAgent < Lemans::Agent
   NAME = "codex"
   STATE = "/run/lemans-codex"
-  PATH = 'export HOME="${HOME:-/root}"; export PATH="$HOME/.local/bin:$PATH"'
 
   def self.recoverable? = true
+
+  def env = { "CODEX_HOME" => STATE }
 
   def initialize(...)
     super
@@ -33,9 +34,13 @@ class CodexAgent < Lemans::Agent
   def install(_task, environment)
     installed = environment.exec!(<<~SH, timeout: 300)
       set -e -o pipefail
-      #{PATH}
+      mkdir -p -m 700 "$CODEX_HOME" "$CODEX_HOME/sessions"
       if ! command -v codex >/dev/null; then
-        curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+        if [ -x "$HOME/.local/bin/codex" ]; then
+          ln -s "$HOME/.local/bin/codex" /usr/local/bin/codex
+        else
+          curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALL_DIR=/usr/local/bin CODEX_NON_INTERACTIVE=1 sh
+        fi
       fi
       codex --version
     SH
@@ -50,10 +55,10 @@ class CodexAgent < Lemans::Agent
       return response_for(prior.except("outcome", "error", "status", "exit_code", "usage"), status: :agent_timeout)
     end
 
-    with_home(environment) do
+    with_auth(environment) do
       Rollout.restore(environment, prior) if prior
 
-      finished = environment.exec(command_for(task, prior&.fetch("thread_id")), timeout: remaining, env: { "CODEX_HOME" => STATE })
+      finished = environment.exec(command_for(task, prior&.fetch("thread_id")), timeout: remaining)
       finished.open_output(&log_collector)
       output = finished.output.lines.map { parse_event(it) || it }
       events = output.grep(Hash)
@@ -89,19 +94,15 @@ class CodexAgent < Lemans::Agent
 
   private
 
-  def with_home(environment)
-    environment.exec!("mkdir -m 700 #{STATE}")
-    begin
-      environment.exec!("mkdir #{STATE}/sessions")
-      Tempfile.create("lemans-codex-auth") do |file|
-        file.write(JSON.generate(@auth))
-        file.flush
-        environment.upload(file.path, "#{STATE}/auth.json")
-      end
-      yield
-    ensure
-      environment.exec!("rm -rf -- #{STATE}")
+  def with_auth(environment)
+    Tempfile.create("lemans-codex-auth") do |file|
+      file.write(JSON.generate(@auth))
+      file.flush
+      environment.upload(file.path, "#{STATE}/auth.json")
     end
+    yield
+  ensure
+    environment.exec!("rm -f #{STATE}/auth.json")
   end
 
   def command_for(task, id)
@@ -115,7 +116,7 @@ class CodexAgent < Lemans::Agent
     else
       argv += [ "--", task.instruction ]
     end
-    "#{PATH}; cd #{Shellwords.escape(task.environment.workdir)} && exec #{argv.shelljoin} </dev/null"
+    "cd #{Shellwords.escape(task.environment.workdir)} && exec #{argv.shelljoin} </dev/null"
   end
 
   # Stderr may share a line with an event.

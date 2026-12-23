@@ -1,9 +1,6 @@
 # frozen_string_literal: true
 
 class AntigravityAgent::Session
-  STATE = "/run/lemans-antigravity"
-  HOME_DIR = "#{STATE}/home"
-  CONFIG = "#{HOME_DIR}/.gemini/antigravity-cli"
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i
 
   # Stderr may share a line with an event.
@@ -57,47 +54,64 @@ class AntigravityAgent::Session
   end
 
   def prepare(auth_file, settings, prior:)
-    @environment.exec!("mkdir -p #{STATE} && mkdir -m 700 #{HOME_DIR}")
-    @created = true
-    @environment.exec!("mkdir -p #{CONFIG}/conversations")
-    write_file("#{CONFIG}/settings.json", JSON.generate(settings))
-    @environment.upload(auth_file, "#{CONFIG}/antigravity-oauth-token") if auth_file
+    @config = @environment.exec!('cd "$HOME/.gemini/antigravity-cli" && mkdir -p conversations && pwd').output.chomp
+    @existing = databases
+    write_file("#{@config}/settings.json", JSON.generate(settings.merge(read_settings)))
+    if auth_file
+      @token = "#{@config}/antigravity-oauth-token"
+      @environment.upload(auth_file, @token)
+    end
     if prior
       prior.fetch("subagents", {}).merge(prior.fetch("conversation_id") => prior).each do |id, conversation|
-        db = "#{CONFIG}/conversations/#{id}.db"
+        @existing.delete("#{id}.db")
+        db = "#{@config}/conversations/#{id}.db"
         write_file(db, Base64.strict_decode64(conversation.fetch("database")))
         write_file("#{db}-wal", Base64.strict_decode64(conversation["wal"])) if conversation["wal"]
-        conversation.fetch("brain_files", {}).each { |path, data| write_file("#{CONFIG}/brain/#{id}/#{path}", Base64.strict_decode64(data)) }
+        conversation.fetch("brain_files", {}).each { |path, data| write_file("#{@config}/brain/#{id}/#{path}", Base64.strict_decode64(data)) }
       end
     end
   end
 
   def collect(id, prior:)
-    databases = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'").output.lines(chomp: true)
-    id = File.basename(databases.first, ".db") if id.to_s.empty? && databases.one?
-    return { "conversation_id" => id, "transcript" => [] } unless id.is_a?(String) && UUID.match?(id)
+    current = databases - @existing
+    id = File.basename(current.first, ".db") if id.to_s.empty? && current.one?
+    return { "conversation_id" => id, "transcript" => [] } unless id.is_a?(String) && UUID.match?(id) && !@existing.include?("#{id}.db")
 
-    raw = collect_conversation(id, databases, prior).merge("conversation_id" => id)
-    children = databases.map { File.basename(it, ".db") }.select { UUID.match?(it) && it != id }
-    raw["subagents"] = children.to_h { |child| [ child, collect_conversation(child, databases, prior&.dig("subagents", child)) ] }
+    raw = collect_conversation(id, current, prior).merge("conversation_id" => id)
+    children = current.map { File.basename(it, ".db") }.select { UUID.match?(it) && it != id }
+    raw["subagents"] = children.to_h { |child| [ child, collect_conversation(child, current, prior&.dig("subagents", child)) ] }
     raw
   end
 
   def close
-    @environment.exec!("rm -rf -- #{HOME_DIR}") if @created
+    @environment.exec!("rm -f #{Shellwords.escape(@token)}") if @token
   end
 
   private
 
+  def databases
+    @environment.exec!("find #{Shellwords.escape(@config)}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'").output.lines(chomp: true)
+  end
+
+  def read_settings
+    path = "#{@config}/settings.json"
+    return {} unless @environment.exec("test -e #{Shellwords.escape(path)}").success?
+
+    JSON.parse(download(path), symbolize_names: true)
+  rescue JSON::ParserError => e
+    raise Lemans::ConfigError, "antigravity: invalid settings.json in agent.setup: #{e.message}"
+  end
+
   def collect_conversation(id, databases, prior)
     raw = { "transcript" => prior&.fetch("transcript") || [] }
-    db = "#{CONFIG}/conversations/#{id}.db"
+    db = "#{@config}/conversations/#{id}.db"
     if databases.include?("#{id}.db")
       raw["database"] = Base64.strict_encode64(download(db))
-      raw["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{db}-wal").success?
+      raw["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{Shellwords.escape(db)}-wal").success?
     end
-    brain = "#{CONFIG}/brain/#{id}"
-    files = @environment.exec!("if test -d #{brain}; then find #{brain} -type f -printf '%P\\0'; fi").output.split("\0")
+    brain = "#{@config}/brain/#{id}"
+    dir = Shellwords.escape(brain)
+    files = @environment.exec!("if test -d #{dir}; then find #{dir} -type f -printf '%P\\0'; fi").output.split("\0")
     transcript = ".system_generated/logs/transcript_full.jsonl"
     if files.include?(transcript)
       raw["transcript"] = (raw.fetch("transcript") + download("#{brain}/#{transcript}").each_line.filter_map { self.class.record(it) }).uniq

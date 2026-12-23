@@ -158,6 +158,73 @@ class ConfigTest < Minitest::Test
     assert_match(/\A[0-9a-f]{16}\z/, load_config.digest)
   end
 
+  def test_named_experiments
+    Dir.mktmpdir do |dir|
+      root = Pathname(dir)
+      root.join("bench.yml").write("name: baseline\ntasks: cases\nenvironment: { image: ruby }\n")
+      task = root.join("cases/hello")
+      task.mkpath
+      task.join("instruction.md").write("---\nsetup: [task-prep]\n---\nGo.\n")
+      task.join("verification_test.rb").write("")
+      task.join("bench.yml").write("name: local\nagent: { timeout: 1h }\n")
+      experiments = root.join("experiments")
+      experiments.mkpath
+      experiments.join("bench.yml").write("name: other\n")
+      experiments.join("base.yaml").write(<<~YAML)
+        inherit_from: ..
+        setup: [prepare]
+        agent:
+          setup: { files: [tool.sh], commands: [install] }
+      YAML
+      experiments.join("tool.sh").write("exit 0")
+      file = experiments.join("toolbox.yml")
+      file.write("inherit_from: base.yaml\nname: toolbox\nagent: { setup: { commands: [configure] } }\n")
+
+      config = Lemans::Config.load_file(file)
+      config.load_options(agent: "nop")
+      trial = config.tasks.fetch(0)
+
+      assert_equal "baseline", config.parent.parent.name
+      assert_nil config.parent.name
+      assert_equal root.join("cases"), config.tasks_dir
+      assert_equal "toolbox", config.name
+      assert_equal "hello", trial.name
+      assert_equal "toolbox", Lemans::Result.from_task(trial).bench
+      assert_equal %w[prepare task-prep], trial.setup.commands
+      assert_equal "nop", trial.config.agent.name
+      assert_in_delta 3600, trial.config.agent.timeout
+      assert_equal [ [ experiments.join("tool.sh"), "tool.sh" ] ], trial.config.agent.setup.files
+      assert_equal %w[configure], trial.config.agent.setup.commands
+      assert_equal %w[install], config.parent.agent.setup.commands
+
+      file.write("inherit_from: base.yaml\nagent: { setup: [replace] }\n")
+      setup = Lemans::Config.load_file(file).agent.setup
+      assert_empty setup.files
+      assert_equal %w[replace], setup.commands
+      file.write("inherit_from: base.yaml\nagent: { setup: ~ }\n")
+      assert_empty Lemans::Config.load_file(file).agent.setup
+    end
+  end
+
+  def test_setup_files_affect_resume
+    Dir.mktmpdir do |dir|
+      root = Pathname(dir)
+      root.join("bench.yml").write(<<~YAML)
+        setup: { files: [project] }
+        agent: { setup: { files: [tool] } }
+        verifier: { setup: { files: [verify] } }
+      YAML
+      files = %w[project tool verify].map { root.join(it) }
+      files.each { it.write("initial") }
+      files.each do |file|
+        before = Lemans::Config.load_file(root).digest
+        file.write("changed")
+
+        refute_equal before, Lemans::Config.load_file(root).digest
+      end
+    end
+  end
+
   def test_inherit_from
     Dir.mktmpdir do |dir|
       root = Pathname(dir)
@@ -185,6 +252,7 @@ class ConfigTest < Minitest::Test
       stage.join("tasks/heavy/instruction.md").write("Go.\n")
       stage.join("bench.yml").write(<<~YAML)
         inherit_from: ../bench.yml
+        tasks: tasks
         agent:
           timeout: 2h
           environment:
@@ -217,7 +285,7 @@ class ConfigTest < Minitest::Test
       assert_equal stage.join("verification"), config.verifier.verification
 
       # A Dockerfile wins over an image, declared or inherited.
-      stage.join("bench.yml").write("inherit_from: ../bench.yml\nenvironment: { image: ruby:3.4 }\n")
+      stage.join("bench.yml").write("inherit_from: ../bench.yml\ntasks: tasks\nenvironment: { image: ruby:3.4 }\n")
       config = Lemans::Config.load_file(stage.to_s)
 
       assert_equal "ruby:3.4", config.environment.image
@@ -225,7 +293,7 @@ class ConfigTest < Minitest::Test
       assert_predicate config.tasks.fetch(0).environment_image, :built?
 
       # An explicit ~ opts out of both the local and the inherited Dockerfile.
-      stage.join("bench.yml").write("inherit_from: ../bench.yml\nenvironment: { image: ruby:3.4, dockerfile: ~ }\n")
+      stage.join("bench.yml").write("inherit_from: ../bench.yml\ntasks: tasks\nenvironment: { image: ruby:3.4, dockerfile: ~ }\n")
       config = Lemans::Config.load_file(stage.to_s)
 
       assert_nil config.environment.dockerfile

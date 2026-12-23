@@ -7,6 +7,22 @@ class AntigravityTest < Minitest::Test
   include BenchFixture
 
   ID = "a22d1eac-0fd3-42c6-846d-0080ce18566d"
+  CONFIG = "/home/runner/.gemini/antigravity-cli"
+
+  class TestAntigravityEnvironment < TestEnvironment
+    def exec(command, **)
+      result = super
+      case command
+      when /&& pwd/ then result.with(output: "#{CONFIG}\n")
+      when /find .*conversations/
+        names = files.keys.grep(%r{/conversations/.*\.db\z}).map { File.basename(it) }
+        result.with(output: names.join("\n"))
+      when /test -s .*db-wal/ then result.with(exit_code: 1)
+      when /find .*brain/ then result.with(output: "")
+      else result
+      end
+    end
+  end
 
   def setup
     @profile = Lemans::Config::Agent.new("antigravity", "gemini#high")
@@ -14,6 +30,14 @@ class AntigravityTest < Minitest::Test
     @profile.timeout = 90
     @agent = build_agent("LEMANS_ANTIGRAVITY_AUTH_FILE" => "/does-not-exist", "GEMINI_API_KEY" => "test-key")
     @task = load_task
+  end
+
+  def test_install_environment
+    sandbox = TestAntigravityEnvironment.new(env: @agent.env)
+    @agent.install(@task, sandbox)
+
+    assert_empty sandbox.command_envs.last
+    assert_includes sandbox.commands.last, "--dir /usr/local/bin"
   end
 
   def test_host_login
@@ -143,7 +167,7 @@ class AntigravityTest < Minitest::Test
                            "brain_files" => { ".system_generated/steps/2/output.txt" => Base64.strict_encode64("prior tool output") })
     prior = AntigravityAgent::Session.recover(JSON.generate(raw))
     uploads = {}
-    env = TestEnvironment.new
+    env = TestAntigravityEnvironment.new
     env.stub(:upload, ->(local, remote) { uploads[File.basename(remote)] = File.binread(local) }) do
       AntigravityAgent::Session.new(env).prepare(nil, {}, prior:)
     end
@@ -154,6 +178,40 @@ class AntigravityTest < Minitest::Test
       JSON.generate(raw.merge("brain_files" => { "../settings.json" => "" })) ].each do |raw|
       assert_raises(Lemans::ConfigError) { AntigravityAgent::Session.recover(raw) }
     end
+  end
+
+  def test_native_settings_from_setup
+    settings = "#{CONFIG}/settings.json"
+    env = TestAntigravityEnvironment.new(files: { settings => '{"hooks":["lint"]}' })
+    session = AntigravityAgent::Session.new(env)
+    env.stub(:upload, ->(local, remote) { env.files[remote] = File.read(local) }) do
+      session.prepare(nil, { modelProvider: "gemini" }, prior: nil)
+
+      assert_equal({ "modelProvider" => "gemini", "hooks" => [ "lint" ] }, JSON.parse(env.files.fetch(settings)))
+      env.files[settings] = "invalid"
+      assert_raises(Lemans::ConfigError) { session.prepare(nil, {}, prior: nil) }
+    end
+  end
+
+  def test_conversations_across_steps
+    env = TestAntigravityEnvironment.new
+    first = AntigravityAgent::Session.new(env)
+    first.prepare(nil, {}, prior: nil)
+    env.files["#{CONFIG}/conversations/#{ID}.db"] = "previous"
+    assert_equal ID, first.collect(nil, prior: nil).fetch("conversation_id")
+    first.close
+
+    second = AntigravityAgent::Session.new(env)
+    second.prepare(nil, {}, prior: nil)
+    root = "00000000-0000-4000-abcd-000000000001"
+    child = "00000000-0000-4000-abcd-000000000002"
+    env.files["#{CONFIG}/conversations/#{root}.db"] = "current"
+    env.files["#{CONFIG}/conversations/#{child}.db"] = "worker"
+    result = second.collect(root, prior: nil)
+
+    assert_equal [ child ], result.fetch("subagents").keys
+    assert_equal "current", Base64.strict_decode64(result.fetch("database"))
+    assert_equal "worker", Base64.strict_decode64(result.dig("subagents", child, "database"))
   end
 
   def test_recovered_response
@@ -167,19 +225,25 @@ class AntigravityTest < Minitest::Test
     ]
     launch = nil
     exit_code = 137
-    session = AntigravityAgent::Session
-    transcript = "#{session::CONFIG}/brain/#{ID}/.system_generated/logs/transcript_full.jsonl"
-    files = { transcript => JSON.generate(second), "#{session::CONFIG}/conversations/#{ID}.db" => "SQLite format 3\0" }
+    transcript = "#{CONFIG}/brain/#{ID}/.system_generated/logs/transcript_full.jsonl"
+    files = { transcript => JSON.generate(second), "#{CONFIG}/conversations/#{ID}.db" => "SQLite format 3\0" }
     env = TestEnvironment.new
-    executor = lambda do |command, timeout: nil, **|
+    executor = lambda do |command, timeout: nil, env: {}, **|
       code = 0
       output = case command
       when /agy --version/ then "1.5.25"
+      when /&& pwd/
+        launch = nil
+        "#{CONFIG}\n"
+      when /test -e .*settings.json/
+        code = 1
+        ""
       when / exec agy /
+        refute env.key?("HOME")
         launch = [ command, timeout ]
         code = exit_code
         events.map { it.is_a?(String) ? it : JSON.generate(it) }.join("\n")
-      when /find .*conversations/ then "#{ID}.db\n"
+      when /find .*conversations/ then launch ? "#{ID}.db\n" : ""
       when /find .*brain/ then ".system_generated/logs/transcript_full.jsonl\0"
       when /test -s .*db-wal/
         code = 1
@@ -201,8 +265,8 @@ class AntigravityTest < Minitest::Test
           assert_includes args, "--dangerously-skip-permissions"
           refute_includes args, "--sandbox"
           refute_includes args, "--disable-slash-commands"
-          assert_equal [ "cd", @task.environment.workdir, "&&", "HOME=#{session::HOME_DIR}", "exec", "agy" ], args[args.index("cd"), 6]
-          settings = JSON.parse(files.fetch("#{session::CONFIG}/settings.json"))
+          assert_equal [ "cd", @task.environment.workdir, "&&", "exec", "agy" ], args.first(5)
+          settings = JSON.parse(files.fetch("#{CONFIG}/settings.json"))
           assert_equal({ "allowNonWorkspaceAccess" => true, "modelProvider" => "gemini" }, settings)
           assert_equal 85, launch.last
           raw = JSON.parse(response.raw_result)
@@ -290,9 +354,9 @@ class AntigravityTest < Minitest::Test
     details = %w[uncached_input_tokens thinking_tokens native_total_tokens]
     assert_equal [ 30, 3, 39 ], saved.fetch("usage").fetch_values(*details)
     assert_equal [ 20, 2, 26 ], saved.fetch("model_usage").fetch("child-model").fetch_values(*details)
-    env = TestEnvironment.new
+    env = TestAntigravityEnvironment.new
     AntigravityAgent::Session.new(env).prepare(nil, {}, prior: AntigravityAgent::Session.recover(JSON.generate(raw)))
-    [ ID, child, grandchild ].each { |id| assert_includes env.uploads.map(&:last), "#{AntigravityAgent::Session::CONFIG}/conversations/#{id}.db" }
+    [ ID, child, grandchild ].each { |id| assert_includes env.uploads.map(&:last), "#{CONFIG}/conversations/#{id}.db" }
     raw.fetch("subagents").delete(grandchild)
     missing = AntigravityAgent::Trajectory.new(raw).usage
     assert_equal 0.0, missing.billed_cost_usd
@@ -316,9 +380,9 @@ class AntigravityTest < Minitest::Test
   end
 
   def uploaded_token(credentials = {})
-    env = TestEnvironment.new
+    env = TestAntigravityEnvironment.new
     build_agent(credentials).run(@task, env)
-    env.uploads.rassoc("#{AntigravityAgent::Session::CONFIG}/antigravity-oauth-token")&.first
+    env.uploads.rassoc("#{CONFIG}/antigravity-oauth-token")&.first
   end
 
   def checkpoint

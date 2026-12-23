@@ -273,11 +273,24 @@ module LemansRemote # :nodoc: all
     def initialize(bench:, selected_tasks: nil)
       @bench = bench
       @selected_tasks = selected_tasks
+      roots = [ bench.tasks_dir ]
+      while bench
+        roots << bench.root
+        bench = bench.parent
+      end
+      @root = @bench.root.ascend.find { |dir| roots.all? { it.ascend.include?(dir) } }
+      @sources = roots.uniq.reject { |dir| dir.parent.ascend.any? { roots.include?(it) } }
     end
+
+    def config_path = @bench.config_path.relative_path_from(@root).to_s
 
     def pack(to:)
       Dir.mktmpdir("lemans-remote-stage") do |stage|
-        stage_files(stage)
+        @sources.each do |source|
+          destination = Pathname(stage).join(source.relative_path_from(@root))
+          destination.mkpath
+          stage_files(source, destination)
+        end
         prune_tasks(stage) if @selected_tasks
         _, err, status = Open3.capture3("tar", "-czf", to, "-C", stage, ".")
         raise "could not pack the bench: #{err}" unless status.success?
@@ -289,14 +302,14 @@ module LemansRemote # :nodoc: all
 
     # Every sandbox gets a copy, so a git bench ships what git would: tracked
     # files plus untracked ones .gitignore lets through.
-    def stage_files(stage)
-      files = git_files
-      return copy_children(stage) unless files
+    def stage_files(root, stage)
+      files = git_files(root)
+      return copy_children(root, stage) unless files
 
       files.each do |relative|
         next if EXCLUDES.include?(relative.split("/", 2).first)
 
-        source = @bench.root.join(relative)
+        source = root.join(relative)
         # The index still lists a file deleted from disk
         next unless File.exist?(source) || File.symlink?(source)
 
@@ -306,8 +319,8 @@ module LemansRemote # :nodoc: all
       end
     end
 
-    def copy_children(stage)
-      @bench.root.children.each do |child|
+    def copy_children(root, stage)
+      root.children.each do |child|
         next if EXCLUDES.include?(child.basename.to_s)
 
         FileUtils.cp_r(child, File.join(stage, child.basename.to_s))
@@ -316,9 +329,9 @@ module LemansRemote # :nodoc: all
 
     # nil when the bench is not a git checkout; a nested repository lists as a
     # bare directory, and is left out
-    def git_files
+    def git_files(root)
       out, _err, status = Open3.capture3(
-        "git", "-C", @bench.root.to_s, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+        "git", "-C", root.to_s, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
       )
       return nil unless status.success?
 
@@ -326,13 +339,10 @@ module LemansRemote # :nodoc: all
     end
 
     def prune_tasks(stage)
-      tasks_rel = @bench.tasks_dir.relative_path_from(@bench.root).to_s
-      staged_tasks = File.join(stage, tasks_rel)
-      Dir.children(staged_tasks).each do |entry|
-        next if @selected_tasks.include?(entry)
-        next unless File.directory?(File.join(staged_tasks, entry))
+      @bench.tasks.each do |task|
+        next if @selected_tasks.include?(task.name)
 
-        FileUtils.rm_rf(File.join(staged_tasks, entry))
+        FileUtils.rm_rf(File.join(stage, task.dir.relative_path_from(@root)))
       end
     end
   end
@@ -342,8 +352,9 @@ module LemansRemote # :nodoc: all
 
     Group = Struct.new(:task, :model, :dirs, keyword_init: true)
 
-    def initialize(runs_dir)
+    def initialize(runs_dir, bench: nil)
       @root = Pathname(runs_dir)
+      @bench = bench
     end
 
     def groups
@@ -371,7 +382,7 @@ module LemansRemote # :nodoc: all
         next if path.relative_path_from(@root).each_filename.include?(TRASH_DIR)
 
         result = read_result(path)
-        [ result, path.dirname ] if result&.invalid?
+        [ result, path.dirname ] if result&.invalid? && result.bench == @bench
       end
     end
 
@@ -582,6 +593,7 @@ module LemansRemote # :nodoc: all
     def initialize(bench:, provisioner:, run_id:, tasks:, models:, extra_args:, extra_env:,
                    timeout_sec:, runs_dir:, keep:, sync:, shell:, command: nil, sources: [], requires: [])
       @bench = bench
+      @archive = BenchArchive.new(bench:, selected_tasks: tasks.empty? ? nil : tasks)
       @provisioner = provisioner
       @run_id = run_id
       @tasks = tasks
@@ -653,8 +665,7 @@ module LemansRemote # :nodoc: all
     def upload_bench(sandbox)
       say :upload, "bench #{@bench.root}"
       Dir.mktmpdir("lemans-remote") do |tmp|
-        archive = BenchArchive.new(bench: @bench, selected_tasks: @tasks.empty? ? nil : @tasks)
-                              .pack(to: File.join(tmp, "bench.tgz"))
+        archive = @archive.pack(to: File.join(tmp, "bench.tgz"))
         File.open(archive, "rb") do |file|
           sandbox.upload(file, REMOTE_BENCH_ARCHIVE)
         end
@@ -709,9 +720,9 @@ module LemansRemote # :nodoc: all
     end
 
     def remote_command
-      return @command if @command
+      return "#{@command} --bench #{Shellwords.escape(@archive.config_path)}" if @command
 
-      command = %w[lemans run --bench .] + LemansRemote.require_args(@requires)
+      command = [ "lemans", "run", "--bench", @archive.config_path ] + LemansRemote.require_args(@requires)
       @tasks.each { command += [ "--task", it ] }
       @models.each { command += [ "--model", it ] }
       command = command.shelljoin
@@ -918,7 +929,7 @@ module LemansRemote # :nodoc: all
 
     map "run" => :run_bench
     desc "run", "Run a bench on a remote Daytona sandbox (fire-and-forget; --sync to wait and download)"
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :task, repeatable: true, desc: "Run task(s) by name (default: all)"
     option :model, repeatable: true, desc: "Override the model(s) from bench.yml"
     option :retry_runs, desc: "Retry invalid results from this local runs directory " \
@@ -942,7 +953,7 @@ module LemansRemote # :nodoc: all
       load_requires!
       bench = Lemans::Config.load_file(options[:bench])
 
-      planner = RetryPlanner.new(options[:retry_runs]) if options[:retry_runs]
+      planner = RetryPlanner.new(options[:retry_runs], bench: bench.name) if options[:retry_runs]
       retry_groups = nil
       if planner
         raise Thor::Error, "lemans-remote: --retry-runs picks the tasks itself — drop --task" if (options[:task] || []).any?
@@ -1006,7 +1017,7 @@ module LemansRemote # :nodoc: all
     end
 
     desc "restart RUN...", "Restart local runs on remote Daytona sandboxes, the way `lemans restart` does (one sandbox per run)"
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :runs_dir, default: "runs", desc: "Local directory holding the runs (sync mode: and receiving the new ones)"
     option :recover, type: :boolean, default: false, desc: "Continue the failed step's agent session from its saved history"
     option :reverify, type: :boolean, default: false,
@@ -1422,7 +1433,7 @@ module LemansRemote # :nodoc: all
     end
 
     def restart_command(sources)
-      argv = [ "lemans", "restart", *sources.map(&:id), "--bench", ".", "--runs-dir", "runs", *LemansRemote.require_args(requires) ]
+      argv = [ "lemans", "restart", *sources.map(&:id), "--runs-dir", "runs", *LemansRemote.require_args(requires) ]
       argv += %w[--backend daytona]
       argv << "--recover" if options[:recover]
       argv << "--reverify" if options[:reverify]

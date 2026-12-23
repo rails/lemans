@@ -6,13 +6,14 @@ module Lemans
       class << self
         include Conversion
 
-        def from_config(data)
+        def from_config(data, root: Pathname("./"))
           return if data.nil?
 
           conf = new
 
           conf.name = data["name"] if data["name"]
           conf.models = Array(data["model"])
+          conf.setup = Setup.from_config(data["setup"], root:) if data["setup"]
           conf.step_limit = integer!(data["step_limit"]) if data["step_limit"]
           conf.cost_limit = float!(data["cost_limit"]) if data["cost_limit"]
           conf.timeout = seconds!(data["timeout"]) if data["timeout"]
@@ -27,7 +28,7 @@ module Lemans
         end
       end
 
-      attr_accessor :name, :models, :timeout,
+      attr_accessor :name, :models, :setup, :timeout,
                     :step_limit, :cost_limit, :exec_timeout, :max_output_tokens,
                     :environment
 
@@ -37,6 +38,7 @@ module Lemans
         {
           "name" => name,
           "model" => models,
+          "setup" => setup.to_h,
           "timeout" => timeout,
           "step_limit" => step_limit,
           "cost_limit" => cost_limit,
@@ -51,6 +53,7 @@ module Lemans
       def initialize(name = "miniswen", model = nil)
         @name = name
         @models = Array(model)
+        @setup = Setup.new
         @step_limit = 100
         @cost_limit = nil
         @exec_timeout = 300

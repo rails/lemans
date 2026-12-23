@@ -5,7 +5,7 @@ require "fileutils"
 # A sandbox made of a Hash, so the phases around verification can be tested without
 # paying for one. It answers only the commands the harness actually issues.
 class TestEnvironment < Lemans::Environment
-  attr_reader :files, :uploads, :commands, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches
+  attr_reader :files, :uploads, :commands, :command_envs, :timeouts, :stopped, :policies, :fresh_sandboxes, :submitted_patches
 
   def initialize(files: {}, on_command: nil, fails: nil, refuses: nil, crashes: nil, labels: {}, network: nil, image: nil, resources: nil, **)
     super(image:, resources:, network:, labels:, **)
@@ -16,6 +16,7 @@ class TestEnvironment < Lemans::Environment
     @crashes = crashes
     @uploads = []
     @commands = []
+    @command_envs = []
     @timeouts = []
     @fresh_sandboxes = []
     @submitted_patches = []
@@ -26,15 +27,16 @@ class TestEnvironment < Lemans::Environment
   end
 
   # Stands in for Environments.build: the trial's first sandbox is this one, later ones are fresh.
-  def build(_backend, network:, labels:, **)
+  def build(_backend, network:, labels:, env: {}, **)
     unless @built
       @built = true
       @network = network
       @labels = labels
+      @env = env
       return self
     end
 
-    sandbox = TestEnvironment.new(on_command: @on_command, fails: @fails, refuses: @refuses, crashes: @crashes, network:, labels:)
+    sandbox = TestEnvironment.new(on_command: @on_command, fails: @fails, refuses: @refuses, crashes: @crashes, network:, labels:, env:)
     fresh_sandboxes << sandbox
     sandbox
   end
@@ -43,6 +45,7 @@ class TestEnvironment < Lemans::Environment
 
   def exec(command, timeout: nil, env: {})
     @commands << command
+    @command_envs << self.env.merge(env)
     @timeouts << timeout
     raise Lemans::InfrastructureError, "the sandbox went away" if @fails&.match?(command)
     return result(1, "no") if @refuses&.match?(command)
