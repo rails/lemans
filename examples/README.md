@@ -39,3 +39,18 @@ All three can continue a failed step with `lemans restart --recover`. They warn 
 Runs on a subscription have `billed_cost_usd` set to 0, so `cost_limit` has no effect on them. `estimated_cost_usd` shows what the same usage would cost at API prices.
 
 The trajectory is built from session files that the agent has access to in its sandbox, so compare it with `agent.log` if a run looks suspicious. Claude Code logs everything its subagents do. Codex and Antigravity log only that a subagent was started: for them, compare the main agent's steps and check that every subagent in the log is also in the trajectory.
+
+### OpenCode with OpenRouter
+
+[OpenCode](opencode.rb) reads `OPENROUTER_API_KEY`. Use a dedicated key with a spending limit because the agent can run shell commands with automatic approval. The sandbox needs a compatible OpenCode binary or Linux x86-64/ARM64 with glibc, curl, tar and gzip to install 1.19.6.
+
+```sh
+lemans -r ./examples/opencode.rb run --bench ./my-bench --agent opencode \
+  --model openrouter/moonshotai/kimi-k2.5 --model openrouter/z-ai/glm-5.2
+```
+
+Append `#effort` to request a reasoning level supported by the model, for example `--model openrouter/z-ai/glm-5.4#max`. Lemans keeps the suffix in reports and sends the effort separately to OpenRouter. Omit it to use the default.
+
+Set `LEMANS_PROVIDER_ORDER` (alias `OPENROUTER_PROVIDER_ORDER`) to comma-separated OpenRouter provider slugs to restrict routing to those providers in order. Leave it unset for default routing. The remote launcher forwards the key and routing variables automatically. Use `--args="--agent opencode"` with `lemans-remote run`.
+
+OpenCode defaults to a ceiling of 131,072 output tokens per call in this adapter, including reasoning. Set `--max-output-tokens` to override it. Model limits still apply. When OpenCode reports zero or omits a cost, Lemans estimates it from RubyLLM’s OpenRouter prices if available. The overall agent timeout applies. A positive `agent.exec_timeout` also caps each Bash command, including model-specified timeouts. Subagent delegation and `restart --recover` are disabled.
