@@ -7,7 +7,7 @@ require "pathname"
 module Lemans
   # Benchmark configuration and task definitions container.
   class Config
-    attr_reader :root, :config_path, :parent, :tasks_dir, :version, :instruction_suffix,
+    attr_reader :root, :config_path, :parent, :name, :tasks_dir, :version, :instruction_suffix,
                 :backend, :concurrency, :attempts
 
     # Nested configs
@@ -21,21 +21,25 @@ module Lemans
       # A task directory's bench.yml is loaded with the bench as its `parent`:
       # inherit_from is implied.
       def load_file(path, parent: nil)
-        path = File.dirname(path) if File.file?(path)
-        raise ConfigError, "bench directory not found: #{path}" unless File.directory?(path)
+        config_path = Pathname(path).expand_path
+        if config_path.directory?
+          filename = FILENAMES.find { config_path.join(it).file? }
+          raise ConfigError, "bench.yml not found in #{path}" unless filename
 
-        config_name = FILENAMES.find { File.file?(File.join(path, it)) }
-
-        raise ConfigError, "bench.yml not found" unless config_name
-
-        config_path = Pathname(File.join(path, config_name))
+          config_path = config_path.join(filename)
+        end
+        raise ConfigError, "bench not found: #{path}" unless config_path.file?
 
         contents = YAML.safe_load_file(config_path.to_s, aliases: true) || {}
-        raise ConfigError, "#{path}: #{config_name} must be a mapping of sections" unless contents.is_a?(Hash)
+        raise ConfigError, "#{config_path} must be a mapping of sections" unless contents.is_a?(Hash)
 
-        root = Pathname(path).expand_path
-
-        parent = load_file(root.join(contents["inherit_from"])) if contents["inherit_from"]
+        root = config_path.dirname
+        name = parent ? parent.name : contents["name"]
+        if contents["inherit_from"]
+          inherited = load_file(root.join(contents["inherit_from"]))
+          contents["tasks"] = inherited.tasks_dir unless parent || contents.key?("tasks")
+          parent = inherited
+        end
 
         if parent
           # Local conventions win over the inherited config (unless declared, even as ~)
@@ -56,7 +60,7 @@ module Lemans
         sections[:tasks_dir] = contents["tasks"]
         sections[:instruction_suffix] = contents["instruction_suffix"]
         sections[:setup] = Setup.from_config(contents["setup"], root:)
-        sections[:agent] = Agent.from_config(contents["agent"])
+        sections[:agent] = Agent.from_config(contents["agent"], root:)
         sections[:environment] = Environment.from_config(contents["environment"])
         sections[:verifier] = Verifier.from_config(contents["verifier"], root:)
         sections.compact!
@@ -67,18 +71,19 @@ module Lemans
           sections[:setup].commands = Array(commands) + sections[:setup].commands
         end
 
-        new(root, config_path:, parent:, **sections)
+        new(root, config_path:, parent:, name:, **sections)
       rescue Psych::Exception => e
         raise ConfigError, "#{path}: #{e.message}"
       end
     end
 
-    def initialize(root = Pathname("./"), config_path: Pathname("./bench.yml"), parent: nil, version: nil, tasks_dir: "tasks",
+    def initialize(root = Pathname("./"), config_path: Pathname("./bench.yml"), parent: nil, name: nil, version: nil, tasks_dir: "tasks",
                    instruction_suffix: nil, setup: nil, agent: Agent.new,
                    environment: Environment.new, verifier: Verifier.new)
       @root = root
       @config_path = config_path
       @parent = parent
+      @name = name
       @version = version
       @tasks_dir = root.join(tasks_dir)
       @instruction_suffix = instruction_suffix
@@ -139,6 +144,9 @@ module Lemans
       @digest ||= begin
         sha = Digest::SHA256.new
         sha << TreeDigest.call(verifier.verification)
+        [ setup, agent.setup, verifier.setup ].each do |section|
+          section.files.each { |local, _| sha << Digest::SHA256.file(local).hexdigest }
+        end
         sha << TreeDigest.call(environment.dockerfile.dirname) if environment.dockerfile
         environment.profiles.each_value { sha << TreeDigest.call(it.dockerfile.dirname) if it.dockerfile }
         sha << Digest::SHA256.file(config_path.to_s).hexdigest if config_path.file?

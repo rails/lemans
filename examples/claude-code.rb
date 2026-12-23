@@ -25,10 +25,10 @@ class ClaudeCodeAgent < Lemans::Agent
   NAME = "claude-code"
 
   CREDENTIALS = %w[CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY].freeze
-  PATH = "export PATH=$HOME/.local/bin:$PATH;"
   API_HOST = "api.anthropic.com"
   STATE_DIR = "/run/lemans-claude"
-  PROJECTS = "#{STATE_DIR}/config/projects"
+  CONFIG = "#{STATE_DIR}/config"
+  PROJECTS = "#{CONFIG}/projects"
 
   OUTCOMES = {
     "success" => :completed,
@@ -37,6 +37,8 @@ class ClaudeCodeAgent < Lemans::Agent
   }.freeze
 
   def self.recoverable? = true
+
+  def env = { "CLAUDE_CONFIG_DIR" => CONFIG }
 
   def initialize(...)
     super
@@ -52,8 +54,17 @@ class ClaudeCodeAgent < Lemans::Agent
   end
 
   def install(_task, environment)
-    environment.exec!("set -o pipefail; #{PATH} command -v claude || { curl -fsSL https://claude.ai/install.sh | bash && command -v claude; }",
-                      timeout: 300)
+    environment.exec!(<<~SH, timeout: 300)
+      set -e -o pipefail
+      mkdir -p -m 700 "$CLAUDE_CONFIG_DIR"
+      if ! command -v claude >/dev/null; then
+        if [ ! -x "$HOME/.local/bin/claude" ]; then
+          curl -fsSL https://claude.ai/install.sh | bash
+        fi
+        ln -s "$HOME/.local/bin/claude" /usr/local/bin/claude
+      fi
+      command -v claude
+    SH
   end
 
   def run(task, environment, history: nil, &log_collector)
@@ -173,12 +184,12 @@ class ClaudeCodeAgent < Lemans::Agent
     argv += [ "--model", name ] unless name.to_s.empty?
     argv += [ "--effort", effort ] if effort
     argv += [ "--max-turns", profile.step_limit ] if profile.step_limit.to_i.positive?
-    "#{PATH} cd #{Shellwords.escape(task.environment.workdir)} && #{argv.map { Shellwords.escape(it.to_s) }.join(" ")}"
+    "cd #{Shellwords.escape(task.environment.workdir)} && #{argv.map { Shellwords.escape(it.to_s) }.join(" ")}"
   end
 
   # IS_SANDBOX lets --dangerously-skip-permissions run as root
   def claude_env
-    env = ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1", "CLAUDE_CONFIG_DIR" => "#{STATE_DIR}/config")
+    env = ENV.slice(*CREDENTIALS).merge("IS_SANDBOX" => "1", "DISABLE_AUTOUPDATER" => "1")
     if profile.exec_timeout.to_i.positive?
       ms = (profile.exec_timeout * 1000).to_i
       env["BASH_DEFAULT_TIMEOUT_MS"] = [ ms, 120_000 ].min.to_s

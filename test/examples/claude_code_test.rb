@@ -20,10 +20,10 @@ class ClaudeCodeTest < Minitest::Test
       case command
       when /claude -p /
         @args = Shellwords.split(command)
-        @launch_env = env
+        @launch_env = command_envs.last
         id = args.fetch((args.index("--resume") || args.index("--session-id")) + 1)
         sessions.each do |path, text|
-          remote = "#{env.fetch('CLAUDE_CONFIG_DIR')}/projects/#{path.gsub('SESSION', id)}"
+          remote = "#{launch_env.fetch('CLAUDE_CONFIG_DIR')}/projects/#{path.gsub('SESSION', id)}"
           files[remote] = files[remote].to_s + text
         end
         reports = [ report ].flatten.compact.map { { modelUsage: { "test-model" => { costBasis: "list" } } }.merge(it, session_id: id) }
@@ -35,13 +35,15 @@ class ClaudeCodeTest < Minitest::Test
     end
   end
 
+  def sandbox = TestClaudeEnvironment.new(env: @agent.env)
+
   def setup
     @previous_key = ENV["ANTHROPIC_API_KEY"]
     ENV["ANTHROPIC_API_KEY"] = "disposable-claude-test-key"
     @profile = Lemans::Config::Agent.new("claude-code", "test-model")
     @agent = Lemans::Agents.build("claude-code", profile: @profile)
     @task = load_task
-    @environment = TestClaudeEnvironment.new
+    @environment = sandbox
     @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.01 }
     @environment.sessions = { "-app/SESSION.jsonl" => JSON.generate(type: "user", message: { content: "Fix this.\n" }) }
   end
@@ -140,7 +142,7 @@ class ClaudeCodeTest < Minitest::Test
     previous = JSON.parse(first.raw_result)
     previous.delete("timing")
     previous["pricing"] = { "test-model" => { "registry" => "original" } }
-    restarted = TestClaudeEnvironment.new
+    restarted = sandbox
     restarted.report = { type: "result", subtype: "success", total_cost_usd: 0.4, num_turns: 1 }
     restarted.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("second")) }
     restarted.duration = 7
@@ -179,7 +181,7 @@ class ClaudeCodeTest < Minitest::Test
     first = JSON.parse(@agent.run(@task, @environment).raw_result)
     first["pricing"] = { "test-model" => { "output" => 10 } }
 
-    interrupted = TestClaudeEnvironment.new
+    interrupted = sandbox
     interrupted.sessions = { "-app/SESSION.jsonl" => [ assistant("two"), assistant("two") ].map { JSON.generate(it) }.join("\n") }
     interrupted.status = 137
     interrupted.duration = 3
@@ -187,7 +189,7 @@ class ClaudeCodeTest < Minitest::Test
     assert_equal :agent_error, second.outcome.status
     assert_in_delta 0.00002, second.usage.estimated_cost_usd, 1e-12
 
-    resumed = TestClaudeEnvironment.new
+    resumed = sandbox
     resumed.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("three")) }
     resumed.report = { type: "result", subtype: "success", total_cost_usd: 0.01, num_turns: 1 }
     resumed.duration = 4
@@ -205,7 +207,7 @@ class ClaudeCodeTest < Minitest::Test
     @profile.timeout = 10
     @environment.duration = 10
     prior = @agent.run(@task, @environment)
-    fresh = TestClaudeEnvironment.new
+    fresh = sandbox
     response = @agent.run(@task, fresh, history: prior.raw_result)
 
     assert_equal :agent_timeout, response.outcome.status
@@ -221,7 +223,7 @@ class ClaudeCodeTest < Minitest::Test
     @environment.status = 124
     @environment.sessions["-app/SESSION.jsonl"] = JSON.generate(assistant("unpriced"))
     unpriced = @agent.run(@task, @environment)
-    fresh = TestClaudeEnvironment.new
+    fresh = sandbox
     fresh.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("continued")) }
     fresh.report = { type: "result", subtype: "success", total_cost_usd: 0.01 }
     response = @agent.run(@task, fresh, history: unpriced.raw_result)
@@ -237,7 +239,7 @@ class ClaudeCodeTest < Minitest::Test
     invalid = [ "invalid", "{}", JSON.generate(prior.except("session_files")),
                 JSON.generate(prior.merge("session_files" => { "-app/#{id}/subagents/agent-orphan.jsonl" => [] })),
                 JSON.generate(prior.merge("session_files" => prior["session_files"].merge("../#{id}.jsonl" => []))) ]
-    fresh = TestClaudeEnvironment.new
+    fresh = sandbox
     invalid.each { |history| assert_raises(Lemans::ConfigError) { @agent.run(@task, fresh, history:) } }
     assert_empty fresh.uploads
     assert_empty fresh.commands
@@ -260,10 +262,15 @@ class ClaudeCodeTest < Minitest::Test
 
   def test_session_isolation_and_recording
     @environment.sessions["-app/another-session.jsonl"] = "{}"
+    @agent.install(@task, @environment)
+    install_env = @environment.command_envs.last
     response = @agent.run(@task, @environment)
     args = @environment.args
 
     refute_includes args, "--settings"
+    assert_equal({ "CLAUDE_CONFIG_DIR" => ClaudeCodeAgent::CONFIG }, install_env)
+    assert_equal install_env, @environment.launch_env.slice(*install_env.keys)
+    refute @environment.launch_env.key?("HOME")
     assert_equal "1", @environment.launch_env.fetch("IS_SANDBOX")
     assert_equal "disposable-claude-test-key", @environment.launch_env["ANTHROPIC_API_KEY"]
     refute_includes args, "disposable-claude-test-key"
@@ -381,7 +388,7 @@ class ClaudeCodeTest < Minitest::Test
       modelUsage: { "test-model" => row, "child" => restored_child } } ].map { JSON.generate(it) }.join("\n") + "\n" }
     @environment.report = { type: "result", subtype: "success", total_cost_usd: 0.1, modelUsage: { "test-model" => row, "child" => initial_child } }
     initial = @agent.run(@task, @environment)
-    resumed = TestClaudeEnvironment.new
+    resumed = sandbox
     resumed.sessions = { "-app/SESSION.jsonl" => JSON.generate(assistant("new")) }
     resumed.report = { type: "result", subtype: "success", total_cost_usd: 0.2, modelUsage: { "test-model" => row.merge("inputTokens" => 7),
                        "child" => restored_child.merge("inputTokens" => 6, "thinkingTokens" => 2, "cacheCreationEphemeral1hInputTokens" => 2) } }

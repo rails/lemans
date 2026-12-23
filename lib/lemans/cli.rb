@@ -47,7 +47,7 @@ module Lemans
     end
 
     desc "tasks", "List the tasks in a bench"
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :tag, desc: "Only tasks carrying this tag", repeatable: true
     def tasks
       config = Config.load_file(options[:bench])
@@ -63,7 +63,7 @@ module Lemans
 
     map "run" => :run_bench
     desc "run", "Run tasks and verify them"
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :task, desc: "Run task(s) by name", repeatable: true
     option :tag, desc: "Run every task carrying this tag(s)", repeatable: true
     option :agent, desc: "Override the agent from bench.yml (miniswen, miniswen-installed, oracle, nop, or one registered by --require)"
@@ -112,7 +112,7 @@ module Lemans
       the failed step's partial patch and lets the agent go on from its history; --reverify replays the
       graded step's patch and runs its verification again.
     DESC
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :runs_dir, default: "./runs", desc: "Directory holding the runs; the new runs go there too"
     option :concurrency, type: :numeric, aliases: "-c", desc: "Restarts in flight at once (default: the bench's)"
     option :backend, desc: "Sandbox backend: docker (default), daytona, or one registered by --require"
@@ -180,7 +180,7 @@ module Lemans
     end
 
     desc "regrade [RUNS_DIR]", "Re-grade stored results from their checks.json after a verification_test.rb grading change"
-    option :bench, default: ".", desc: "Directory holding bench.yml"
+    option :bench, default: ".", desc: "Bench file or directory holding bench.yml"
     option :task, desc: "Re-grade these tasks' runs", repeatable: true, required: true
     option :runs_dir, default: "./runs", desc: "Directory holding run directories (or pass it as RUNS_DIR)"
     option :mapping, banner: "PATH",
@@ -224,7 +224,7 @@ module Lemans
                       repeatable: true
     option :format, default: "table", enum: %w[table csv], desc: "Output format"
     option :aggregate, aliases: "-A", banner: "COLUMNS", lazy_default: "task-model",
-                       desc: "Group results by 1-3 dash-joined columns (task, agent, model)"
+                       desc: "Group results by dash-joined columns (bench, task, agent, model)"
     option :sort, aliases: "-S", banner: "COLUMNS",
                   desc: "Sort by dash-joined columns, e.g. solved-reward (numbers high to low, names A-Z; ^column reverses)"
     option :skip_invalid, type: :boolean, default: false, desc: "Leave out trials with an invalid outcome"

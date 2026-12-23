@@ -72,6 +72,7 @@ class TrialTest < Minitest::Test
       assert_match(/\Adiff /, submission)
       assert_equal filter.filter(submission), store.read_artifact(result, "agent.patch")
       assert_equal %w[allowlist], env.policies.map(&:mode)
+      assert_equal({ "LEMANS_AGENT" => "oracle" }, env.env)
       assert_equal %w[none], verifier.policies.map(&:mode)
       assert_equal "verifier", verifier.labels["lemans.phase"]
       assert_predicate verifier, :stopped
@@ -97,6 +98,56 @@ class TrialTest < Minitest::Test
     run_trial(task, agent: "oracle", environment: env)
 
     assert_equal [ "rubygems.org" ], env.fresh_sandboxes.fetch(0).policies.last.hosts
+  end
+
+  def test_agent_setup_in_a_multistep_trial
+    with_multistep_task do |task|
+      task.setup.commands << "prepare project"
+      task.config.agent.setup.files << [ task.dir.join("instruction.md"), "config" ]
+      task.config.agent.setup.commands << "configure"
+      agent = Lemans::Agents::Oracle.new(profile: task.config.agent)
+      agent.define_singleton_method(:install) { |_, environment| environment.exec!("install") }
+      agent.define_singleton_method(:env) { { "AGENT_CONFIG" => "/custom" } }
+      sandbox = stateful_sandbox
+      observed = []
+      sandbox.define_singleton_method(:exec) do |command, **options|
+        observed << policies.size if command == "configure"
+        result = super(command, **options)
+        command.include?("write-tree") ? result(0, "a" * 40) : result
+      end
+
+      result = run_trial(task, agent:, environment: sandbox, store: TestStore.new)
+
+      assert_equal :completed, result.status
+      env = { "LEMANS_AGENT" => "oracle", "AGENT_CONFIG" => "/custom" }
+      assert_equal env, sandbox.env
+      assert_equal [ 0 ], observed
+      assert_equal env, sandbox.command_envs.fetch(sandbox.commands.index("configure"))
+      assert_equal env, sandbox.command_envs.fetch(sandbox.commands.index("prepare project"))
+      assert_equal env, sandbox.command_envs.fetch(sandbox.commands.index("install"))
+      assert_equal [ env, env ], sandbox.commands.zip(sandbox.command_envs).filter_map { |command, vars| vars if command.include?("/solution/") }
+      assert_equal [ "prepare project", "rm -rf /lemans", "install", "configure", "rm -rf /lemans" ],
+                   sandbox.commands.grep(/^(prepare project|install|configure|rm -rf \/lemans)$/)
+      assert_includes sandbox.uploads.map(&:last), "/lemans/setup/config"
+      verifier = sandbox.fresh_sandboxes.fetch(0)
+      assert_includes verifier.commands, "prepare project"
+      assert_equal({ "LEMANS_AGENT" => "oracle" }, verifier.env)
+      assert_equal verifier.env, verifier.command_envs.fetch(verifier.commands.index("prepare project"))
+      refute verifier.command_envs.any? { it.key?("AGENT_CONFIG") }
+      refute_includes verifier.commands, "configure"
+      refute_includes verifier.uploads.map(&:last), "/lemans/setup/config"
+    end
+  end
+
+  def test_agent_setup_cannot_change_the_project
+    task = load_task
+    task.config.agent.setup.commands << "touch AGENTS.md"
+    env = sandbox
+    error = assert_raises(Lemans::ConfigError) { run_trial(task, environment: env) }
+
+    assert_includes error.message, "top-level setup"
+    assert_empty env.policies
+    assert_predicate env, :stopped
   end
 
   def test_the_fractional_reward_lands_on_the_result
@@ -906,6 +957,7 @@ class TrialTest < Minitest::Test
       assert_in_delta 1.0, result.reward
       assert_predicate env, :stopped
       assert_empty env.fresh_sandboxes
+      assert_equal({ "LEMANS_AGENT" => source.agent }, env.env)
       assert_equal archived, store.read_artifact(result, "agent.patch")
       assert_equal [ archived ], env.submitted_patches
       assert_equal %i[environment_setup agent verifier], result.phases.map(&:name)

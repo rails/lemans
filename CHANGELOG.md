@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+- `bench.yml` now supports `name` field. Name a bench with `name`, then compare runs with `lemans report -A bench-agent-model`.
+- `lemans run --bench` now supports explicitly specifying bench files, and they don't have to be called `bench.yml` (e.g. `lemans run --bench experiments/supply-agents-md.yml`).
+- Breaking: benches inherited with `inherit_from` now share the parent's tasks by default (the path is automatically resolved correctly).
+- Support `agent.setup` similarly to top-level `setup` and `environment.setup` fields in `bench.yml` files. This allows configuring the agent after installation. Editing setup files invalidates cached attempts for `--resume`.
+- Agent adapters can define `env` to set variables when lemans creates the agent sandbox.
+- Codex, Claude Code and Antigravity reuse installed CLIs or install them in `/usr/local/bin`.
+
 ## [2.0.0.rc.1] - 2026-12-17
 
 ### Sandboxes

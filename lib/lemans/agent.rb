@@ -34,6 +34,8 @@ module Lemans
 
     def name = self.class::NAME
 
+    def env = {}
+
     # Run before the agent phase's network policy narrows, so an agent that
     # pulls its own runtime can still reach a package index.
     def install(_task, _environment) = nil

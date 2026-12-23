@@ -73,6 +73,18 @@ class TrialPatchTest < Minitest::Test
     end
   end
 
+  def test_setup_preserves_a_recovered_worktree
+    Dir.mktmpdir do |dir|
+      patch, work = sandbox_patch(Pathname(dir))
+      work.join("config.rb").write("partial solution")
+      work.join(".gitignore").write("cache\n")
+
+      assert patch.unchanged? { work.join("cache").write("ignored") }
+      refute patch.unchanged? { work.join("AGENTS.md").write("project edit") }
+      assert_includes patch.collect!, "partial solution"
+    end
+  end
+
   private
 
   def sandbox_patch(root)

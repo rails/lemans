@@ -204,6 +204,10 @@ class ResultTest < Minitest::Test
     assert_in_delta 0.7, Lemans::Result.from_json({ **data, credit: 0.7 }).reward
     assert_in_delta 12.3, result.duration
     assert_equal "abc", result.revision.commit
+    assert_nil result.bench
+    named = Lemans::Result.from_json(data.merge(bench: "toolbox"))
+    assert_equal "toolbox", named.as_json[:bench]
+    assert_nil named.revision
     assert_equal %i[environment_setup], result.phases.map(&:name)
   end
 

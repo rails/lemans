@@ -4,11 +4,11 @@ require "test_helper"
 require "csv"
 
 class CLIReportTest < Minitest::Test
-  def store_result(store, trial:, task: "hello-world", agent: "miniswen", reward: 1.0,
+  def store_result(store, trial:, task: "hello-world", agent: "miniswen", reward: 1.0, bench: nil,
                    outcome: :completed, detail: nil, cost: 0.0001, billed_cost_usd: nil, tags: [],
                    model: "openrouter/deepseek/deepseek-v4-flash", metadata: {},
                    tokens: { input_tokens: 900, output_tokens: 100 }, duration: 10, steps: 2)
-    result = Lemans::Result.new(task:, agent:, model:, id: trial)
+    result = Lemans::Result.new(task:, agent:, model:, id: trial, bench:)
     result.tags = tags
     result.metadata = metadata
     started = Time.utc(2026, 8, 11, 10, trial.length % 10)
@@ -20,6 +20,27 @@ class CLIReportTest < Minitest::Test
     result.graded!(reward) unless reward.nil?
     store.save(result)
     result
+  end
+
+  def test_compare_benches
+    Dir.mktmpdir do |dir|
+      store = Lemans::Stores::FS.new(dir)
+      store_result(store, trial: "hello-world__aaa", bench: "toolbox")
+      store_result(store, trial: "hello-world__bbb", bench: "baseline", reward: 0.0)
+      report = Lemans::CLI::Report.load(store, show_columns: "bench").order_by!("bench")
+      aggregate = Lemans::CLI::Report::Aggregate
+      rows = report.to_rows
+
+      assert_equal %w[baseline toolbox], rows.drop(1).map { it[rows.first.index("bench")] }
+      assert_equal %w[baseline toolbox], CSV.parse(report.to_csv, headers: true)["bench"]
+      report = Lemans::CLI::Report.load(store)
+      refute_includes report.to_rows.first, "bench"
+      grouped = aggregate.new(report, keys: aggregate.keys("bench-task-agent-model"))
+      assert_equal %w[bench task agent model solved], grouped.to_rows.first.take(5)
+      assert_equal %w[0/1 1/1], grouped.to_rows.drop(1).map { it[4] }
+      assert_equal %w[baseline toolbox], CSV.parse(grouped.to_csv, headers: true)["bench"]
+      assert_equal "1/2", aggregate.new(report, keys: [ :model ]).to_rows.last[1]
+    end
   end
 
   def with_store

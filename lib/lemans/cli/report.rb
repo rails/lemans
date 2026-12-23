@@ -16,11 +16,11 @@ module Lemans
         *%i[task agent model reward outcome scored],
         *USAGE_COLUMNS,
         *DURATION_COLUMNS,
-        *%i[started_at trial tags detail completed_steps total_steps features_passed features_total]
+        *%i[started_at trial tags detail completed_steps total_steps features_passed features_total bench]
       ].freeze
 
       TABLE_COLUMNS = [
-        *%i[task agent model reward outcome],
+        *%i[task agent model bench reward outcome],
         *USAGE_COLUMNS,
         *DURATION_COLUMNS,
         *%i[progress features trial]
@@ -33,7 +33,7 @@ module Lemans
         environment_setup_duration agent_duration verifier_duration
       ].freeze
 
-      TEXT_COLUMNS = %i[task agent model outcome trial].freeze
+      TEXT_COLUMNS = %i[bench task agent model outcome trial].freeze
 
       TABLE_LABELS = {
         cost_usd: "cost",
@@ -60,6 +60,7 @@ module Lemans
         def row_from(result)
           usage = result.usage
           {
+            bench: result.bench,
             task: result.task,
             agent: result.agent,
             model: result.model,
@@ -274,11 +275,11 @@ module Lemans
       def table_columns
         columns = TABLE_COLUMNS.dup
         columns.insert(columns.index(:trial), *feature_columns)
-        visible_columns(columns)
+        visible_columns(columns, hidden: [ :bench ])
       end
 
-      def visible_columns(columns)
-        hidden = HIDDEN_COLUMNS.dup
+      def visible_columns(columns, hidden: [])
+        hidden += HIDDEN_COLUMNS
         hidden << :features unless features?
         hidden.concat(feature_columns) unless show_features
         shown = self.class.shown_columns(show_columns, allowed: columns)

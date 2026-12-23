@@ -43,6 +43,12 @@ module Lemans
       # and restore! comes back here.
       def savepoint! = @savepoint = write_tree
 
+      def unchanged?
+        before = write_tree
+        yield
+        write_tree == before
+      end
+
       # Brings a fresh tree to where an earlier run left it: the settled steps'
       # patches applied in order and marked as the savepoint, then the work of
       # the step that run stopped in, on top of it, so collect! sees it as this step's.

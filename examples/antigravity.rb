@@ -7,7 +7,6 @@ require "tempfile"
 
 class AntigravityAgent < Lemans::Agent
   NAME = "antigravity"
-  PATH = 'export PATH="$PATH:${HOME:-/root}/.local/bin:/opt/lemans-antigravity"'
 
   def self.recoverable? = true
 
@@ -31,9 +30,13 @@ class AntigravityAgent < Lemans::Agent
   def install(_task, environment)
     installed = environment.exec!(<<~SH, timeout: 300)
       set -eu -o pipefail
-      #{PATH}
+      mkdir -p -m 700 "$HOME/.gemini/antigravity-cli"
       if ! command -v agy >/dev/null; then
-        curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir "${HOME:-/root}/.local/bin"
+        if [ -x "$HOME/.local/bin/agy" ]; then
+          ln -s "$HOME/.local/bin/agy" /usr/local/bin/agy
+        else
+          curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin
+        fi
       fi
       agy --version
     SH
@@ -102,7 +105,7 @@ class AntigravityAgent < Lemans::Agent
     args += [ "--effort", effort ] if effort
     args += [ "--conversation", id ] if id
     args += [ "-p", prompt ]
-    "#{PATH}; cd #{Shellwords.escape(task.environment.workdir)} && HOME=#{Session::HOME_DIR} exec #{args.shelljoin}"
+    "cd #{Shellwords.escape(task.environment.workdir)} && exec #{args.shelljoin}"
   end
 
   def response_for(raw, status: :completed, error: nil, prior: nil)

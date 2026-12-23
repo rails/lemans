@@ -9,16 +9,16 @@ module Lemans
       # attempts, median time, mean spend per run. Groups by any 1-3 of
       # task, agent, model — "task-model" reads as two columns.
       class Aggregate
-        KEYS = %i[task agent model].freeze
+        KEYS = %i[task agent model bench].freeze
         METRICS = (%i[solved reward features] + DURATION_COLUMNS + USAGE_COLUMNS).freeze
 
         attr_reader :report, :keys
 
         def self.keys(spec)
           keys = spec.to_s.split("-").map(&:to_sym)
-          return keys if keys.size.between?(1, 3) && keys.uniq == keys && (keys - KEYS).empty?
+          return keys if keys.any? && keys.uniq == keys && (keys - KEYS).empty?
 
-          raise ConfigError, "--aggregate: expected 1-3 of #{KEYS.join(", ")} joined by dashes (got #{spec.inspect})"
+          raise ConfigError, "--aggregate: expected 1-#{KEYS.size} of #{KEYS.join(", ")} joined by dashes (got #{spec.inspect})"
         end
 
         def initialize(report, keys:)

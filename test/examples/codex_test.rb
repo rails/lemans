@@ -18,14 +18,11 @@ class CodexAgentTest < Minitest::Test
     def exec(command, timeout: nil, env: {})
       case command
       when /&& exec codex exec /
-        events, status = turn.call(command, timeout, env)
+        events, status = turn.call(command, timeout, self.env.merge(env))
         ExecResult.new(command:, output: events.map { it.is_a?(String) ? it : JSON.generate(it) }.join("\n"), exit_code: status, duration: 2.5)
       when /\Afind .*sessions -type f/
         paths = files.keys.grep(/\.jsonl\z/)
         ExecResult.new(command:, output: paths.join("\0"), exit_code: 0, duration: 0)
-      when "rm -rf -- #{CodexAgent::STATE}"
-        files.delete_if { |path, _| path.start_with?("#{CodexAgent::STATE}/") }
-        super
       else super
       end
     end
@@ -71,7 +68,7 @@ class CodexAgentTest < Minitest::Test
     agent = build_agent(profile)
     Dir.mktmpdir do |dir|
       home = Pathname(dir)
-      shell = lambda do |command, **|
+      shell = lambda do |command, env: {}, **|
         spec = <<~SH
           curl() {
             test "$2" = https://chatgpt.com/codex/install.sh || exit 1
@@ -79,22 +76,27 @@ class CodexAgentTest < Minitest::Test
           }
           #{command}
         SH
-        output, status = Open3.capture2e({ "HOME" => dir, "PATH" => "/usr/bin:/bin", "BASH_ENV" => "/dev/null" }, "bash", "-c", spec)
+        variables = { "HOME" => dir, "PATH" => "#{dir}/bin:/usr/bin:/bin", "CODEX_HOME" => "#{dir}/.codex", "BASH_ENV" => "/dev/null" }
+        output, status = Open3.capture2e(variables.merge(env), "bash", "-c", spec, unsetenv_others: true)
         Lemans::Environment::ExecResult.new(command:, output:, exit_code: status.exitstatus, duration: 0)
       end
       sandbox = TestEnvironment.new
       sandbox.stub(:exec, shell) do
         assert_raises(Lemans::InfrastructureError) { agent.install(nil, sandbox) }
         home.join("installer").write(<<~SH)
-          mkdir -p "$HOME/.local/bin"
-          echo '#!/bin/sh' > "$HOME/.local/bin/codex"
-          echo 'echo codex-cli 1.2.3' >> "$HOME/.local/bin/codex"
-          chmod +x "$HOME/.local/bin/codex"
+          test "$CODEX_INSTALL_DIR" = /usr/local/bin || exit 1
+          mkdir -p "$HOME/bin"
+          echo '#!/bin/sh' > "$HOME/bin/codex"
+          echo 'echo codex-cli 1.2.3' >> "$HOME/bin/codex"
+          chmod +x "$HOME/bin/codex"
         SH
         agent.install(nil, sandbox)
         home.join("installer").unlink
         agent.install(nil, sandbox)
-        assert_predicate home.join(".local/bin/codex"), :executable?
+        assert_predicate home.join(".codex"), :directory?
+        assert_predicate home.join("bin/codex"), :executable?
+        assert_equal "codex-cli 1.2.3\n", sandbox.exec!("codex --version", env: { "HOME" => "/another" }).output
+        assert_equal "#{dir}/bin/codex\n", sandbox.exec("command -v codex").output
       end
     end
   end
@@ -123,7 +125,6 @@ class CodexAgentTest < Minitest::Test
 
   def test_login_snapshot
     profile = Lemans::Config::Agent.new("codex", "m")
-    environment = TestCodexEnvironment.new
     Dir.mktmpdir do |dir|
       path = Pathname(dir).join("auth.json")
       credentials = { "LEMANS_CODEX_AUTH_FILE" => path.to_s }
@@ -133,6 +134,8 @@ class CodexAgentTest < Minitest::Test
       original = JSON.generate(tokens: { access_token: "access", refresh_token: "refresh" })
       path.write(original)
       agent = build_agent(profile, credentials.merge("OPENAI_API_KEY" => "unused-api-key"))
+      config = { "#{CodexAgent::STATE}/config.toml" => "configured" }
+      environment = TestCodexEnvironment.new(env: agent.env, files: config.dup)
       environment.turn = lambda do |command, _, env|
         auth = JSON.parse(environment.files.fetch("#{CodexAgent::STATE}/auth.json"))
         assert_equal "chatgptAuthTokens", auth["auth_mode"]
@@ -151,7 +154,7 @@ class CodexAgentTest < Minitest::Test
       assert_equal [ 0.0, nil ], JSON.parse(response.raw_result).fetch_values("billed_cost_usd", "estimated_cost_usd")
       assert_equal 0.0, response.trajectory.to_atif.dig(:final_metrics, :total_cost_usd)
       assert_equal original, path.read
-      assert_empty environment.files
+      assert_equal config, environment.files
       refute_includes response.raw_result, "refresh"
     end
   end
@@ -166,7 +169,10 @@ class CodexAgentTest < Minitest::Test
     environment = TestCodexEnvironment.new(on_command: ->(files) { files["/logs/verifier/reward.txt"] = "1" })
     environment.turn = lambda do |command, timeout, env|
       assert_equal config.agent.timeout, timeout
-      assert_equal({ "CODEX_HOME" => CodexAgent::STATE }, env)
+      assert_equal CodexAgent::STATE, env.fetch("CODEX_HOME")
+      refute env.key?("PATH")
+      refute env.key?("HOME")
+      assert_equal "codex", env.fetch("LEMANS_AGENT")
       assert_equal({ "OPENAI_API_KEY" => "example-key" }, JSON.parse(environment.files.fetch("#{CodexAgent::STATE}/auth.json")))
       argv = Shellwords.split(command)
       assert_includes argv, "--dangerously-bypass-approvals-and-sandbox"
@@ -297,7 +303,7 @@ class CodexAgentTest < Minitest::Test
       }
     }
     record_usage = true
-    sandbox = TestCodexEnvironment.new
+    sandbox = TestCodexEnvironment.new(env: agent.env)
     sandbox.turn = lambda do |command, remaining, env|
       assert_equal 50, remaining
       argv = Shellwords.split(command)

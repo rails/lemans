@@ -135,7 +135,7 @@ module Lemans
     end
 
     # attributes that must be initialized/specified during construction
-    attr_reader :id, :task, :agent, :model, :index,
+    attr_reader :id, :task, :agent, :model, :index, :bench,
                 :profile_digest, :task_digest, :revision
 
     attr_accessor :tags, :metadata, :restarted_from, :total_steps
@@ -146,12 +146,13 @@ module Lemans
     # outcome-related attributes (we use setter-like methods, not accessors)
     attr_reader :reward, :features, :outcome, :usage
 
-    def initialize(task:, agent:, model:, id: nil, index: nil,
+    def initialize(task:, agent:, model:, id: nil, index: nil, bench: nil,
                    profile_digest: nil, task_digest: nil, revision: nil)
       @task = task
       @agent = agent
       @model = model
       @index = index
+      @bench = bench
       @profile_digest = profile_digest
       @task_digest = task_digest
       @revision = revision
@@ -277,7 +278,7 @@ module Lemans
 
     def as_json(**)
       {
-        trial: id, task:, agent:, model:, index:,
+        trial: id, task:, agent:, model:, index:, bench:,
         profile_digest:, task_digest:, revision: revision&.as_json,
         restarted_from: restarted_from&.as_json,
         lemans_version: VERSION,
@@ -295,6 +296,7 @@ module Lemans
           **data.slice(:task, :agent, :model, :index, :profile_digest, :task_digest),
           # 0.2.x releases spell the id `run:`.
           id: data[:trial] || data[:run],
+          bench: (data[:bench] if data[:bench].is_a?(String)),
           revision: revision_from(data)
         )
         result.tags = data[:tags] || []
@@ -331,6 +333,7 @@ module Lemans
         config = definition.config
         result = new(
           task: definition.name,
+          bench: config.name,
           agent: config.agent_name,
           model: config.models.first,
           profile_digest: config.digest,
@@ -349,7 +352,7 @@ module Lemans
       # Legacy files spell revision `bench:`.
       def revision_from(data)
         raw = data[:revision] || data[:bench]
-        raw && Revision.new(commit: raw[:commit], dirty: raw[:dirty])
+        Revision.new(commit: raw[:commit], dirty: raw[:dirty]) if raw.is_a?(Hash)
       end
 
       # Legacy files record phases as a name-keyed mapping.

@@ -112,6 +112,7 @@ module Lemans
     def completed_attempts(task, model)
       completed_runs.count do |run|
         run.task == task.name &&
+          run.bench == task.config.name &&
           run.model == (model || config.agent.model) &&
           run.agent == task.config.agent_name &&
           run.profile_digest == task.config.digest &&
