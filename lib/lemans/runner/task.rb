@@ -52,6 +52,9 @@ module Lemans
         @status = :finished
         reporter&.record(:finished, result)
         result
+      rescue Shutdown, Interrupt, StandardError => e
+        result.failed!(:cancelled, e.message) if result.scored? && result.reward.nil?
+        raise
       ensure
         store&.save(result) unless result.pending?
       end

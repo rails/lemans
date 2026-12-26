@@ -51,50 +51,31 @@ module Lemans
       end
     end
 
-    CostSource = Data.define(:name, :model, :priced_as, :registry) do
-      # Build a cost source record from a possibly partial Hash
-      def self.build(**source)
-        new(**self.members.to_h { [ it, nil ] }, **source)
+    Usage = Data.define(:input_tokens, :output_tokens, :cached_tokens, :steps, :estimated_cost_usd, :billed_cost_usd) do
+      def as_json(**) = to_h
+
+      # A multistep trial's totals; an unknown count or cost in any step makes the sum unknown.
+      def +(other) = self.class.new(**members.to_h { [ it, sum(public_send(it), other&.public_send(it)) ] })
+
+      private def sum(left, right)
+        left + right if left && right
       end
-    end
 
-    Usage = Data.define(
-      :input_tokens, :output_tokens,
-      :cached_tokens, :steps,
-      :cost_usd, :cost_source
-    ) do
-      def as_json(**) = to_h.merge(cost_source: cost_source&.to_h).compact
+      def self.unknown = new(**members.to_h { [ it, nil ] })
 
-      # A multistep trial's totals; an unknown step cost makes the sum unknown.
-      def +(other)
-        self.class.new(
-          input_tokens: input_tokens + other.input_tokens,
-          output_tokens: output_tokens + other.output_tokens,
-          cached_tokens: cached_tokens + other.cached_tokens,
-          steps: steps + other.steps,
-          cost_usd: cost_usd && other.cost_usd && cost_usd + other.cost_usd,
-          cost_source: other.cost_source || cost_source
+      def self.zero = new(**members.to_h { [ it, 0 ] })
+
+      def self.from_json(data)
+        new(
+          input_tokens: data[:input_tokens],
+          output_tokens: data[:output_tokens],
+          cached_tokens: data[:cached_tokens],
+          steps: data[:steps],
+          # Fallback for 1.x files (they had only cost_usd: as billed when the provider said, else the registry price)
+          estimated_cost_usd: data.fetch(:estimated_cost_usd) { data[:cost_usd] },
+          billed_cost_usd: data[:billed_cost_usd]
         )
       end
-    end
-
-    def Usage.zero
-      new(input_tokens: 0, output_tokens: 0, cached_tokens: 0, steps: 0, cost_usd: 0.0, cost_source: nil)
-    end
-
-    def Usage.from_json(data)
-      # Older files carry a partial cost_source (just the name).
-      if (source = data[:cost_source])
-        cost_source = CostSource.build(**source)
-      end
-      new(
-        input_tokens: data[:input_tokens],
-        output_tokens: data[:output_tokens],
-        cached_tokens: data[:cached_tokens],
-        steps: data[:steps],
-        cost_usd: data[:cost_usd],
-        cost_source:
-      )
     end
 
     class Phase # :nodoc:
@@ -118,7 +99,8 @@ module Lemans
         {
           name:,
           started_at: started_at.iso8601(6),
-          finished_at: finished_at&.iso8601(6)
+          finished_at: finished_at&.iso8601(6),
+          duration:
         }
       end
 
@@ -143,11 +125,11 @@ module Lemans
     end
 
     Step = Data.define(:outcome, :usage, :duration) do
-      def as_json(**) = { outcome: outcome.as_json, usage: usage&.as_json, duration: }.compact
+      def as_json(**) = { outcome: outcome.as_json, usage: usage.as_json, duration: }.compact
 
       def self.from_json(data)
         new(outcome: Outcome.from_json(data[:outcome]),
-            usage: data[:usage] && Usage.from_json(data[:usage]),
+            usage: Usage.from_json(data[:usage] || {}),
             duration: data[:duration])
       end
     end
@@ -157,11 +139,12 @@ module Lemans
                 :profile_digest, :task_digest, :revision
 
     attr_accessor :tags, :metadata, :restarted_from, :total_steps
+    attr_writer :started_at, :finished_at
 
     attr_reader :phases, :steps
 
     # outcome-related attributes (we use setter-like methods, not accessors)
-    attr_reader :reward, :credit, :features, :outcome, :usage
+    attr_reader :reward, :features, :outcome, :usage
 
     def initialize(task:, agent:, model:, id: nil, index: nil,
                    profile_digest: nil, task_digest: nil, revision: nil)
@@ -182,6 +165,7 @@ module Lemans
 
       @id = id || "#{task}__#{SecureRandom.alphanumeric(7)}"
       @outcome = Outcome.new(:pending)
+      @usage = Usage.zero
     end
 
     def phase_started(name, started_at = nil)
@@ -197,9 +181,9 @@ module Lemans
       phases.last.finish!(finished_at)
     end
 
-    def started_at = phases.first&.started_at
+    def started_at = @started_at || phases.first&.started_at
 
-    def finished_at = phases.last&.finished_at
+    def finished_at = @started_at ? @finished_at : phases.last&.finished_at
 
     def status = outcome.status
 
@@ -211,13 +195,15 @@ module Lemans
 
     def invalid? = outcome.invalid?
 
+    def solved? = reward.to_f.positive?
+
     def duration
       @duration || (finished_at && started_at && (finished_at - started_at).round(1))
     end
 
     def completed!(outcome, usage = nil, duration: nil)
       @outcome = outcome.is_a?(Outcome) ? outcome : Outcome.new(outcome)
-      @usage = usage
+      @usage = Usage.zero + usage
       @duration = duration if duration
       self
     end
@@ -225,26 +211,25 @@ module Lemans
     def step_completed!(outcome, usage = nil, duration: nil)
       outcome = outcome.is_a?(Outcome) ? outcome : Outcome.new(outcome)
       @steps ||= []
-      steps << Step.new(outcome:, usage:, duration:)
+      steps << Step.new(outcome:, usage: Usage.zero + usage, duration:)
       # aggregate right away (so we don't lose data on failure)
       completed!(outcome, aggregate_usage)
     end
 
-    def graded!(reward, credit: reward, features: nil)
+    def graded!(reward, features: nil)
       @reward = reward
-      @credit = credit
       @features = features
       self
     end
 
-    def failed!(reason, detail)
+    def failed!(reason, detail, usage: nil)
       # do not override already stored error
       # (in case we have rescue cascades)
       return self if outcome.invalid? && !outcome.pending?
 
+      @usage = aggregate_usage + usage if usage
       @outcome = Outcome.new(reason, detail)
       @reward = nil
-      @credit = nil
       @features = nil
       self
     end
@@ -252,46 +237,43 @@ module Lemans
     # A step is settled once the next one started: it passed its gate and left a savepoint.
     def settled_steps
       names = phases.map(&:name)
-      (1..steps.to_a.size).count { names.include?(:"agent.#{it + 1}") }
+      settled = (1..steps.to_a.size).count { names.include?(:"agent.#{it + 1}") }
+      restarted_from ? [ settled, restarted_from.step - 1 ].max : settled
     end
 
     # The step whose verification ran last, nil when none did
     def verified_step
-      name = phases.reverse.find { it.name.to_s.match?(/\Averifier(\.\d+)?\z/) }&.name or return nil
-      name.to_s[/\.(\d+)\z/, 1]&.to_i || steps&.size || 1
+      name = phases.reverse.find { it.name.to_s.match?(/\Averifier(\.\d+)?\z/) }&.name
+      verified = name.to_s[/\.(\d+)\z/, 1]&.to_i || steps&.size || 1 if name
+      target = restarted_from.step if restarted_from&.mode == "reverify"
+      [ verified, target ].compact.max
     end
+
+    def restart_step(mode) = mode == :reverify ? verified_step : settled_steps + 1
 
     # Carries over the steps before `step`; a reverification carries `step` itself too.
     def restart!(source, step:, mode: nil)
       @restarted_from = Restart.new(trial: source.id, step:, mode: mode&.to_s)
-      carried = mode == :reverify ? step : step - 1
+      source.phases.each do |phase|
+        target = phase.name == :agent || phase.name == :"agent.#{step}"
+        break if target && !mode
 
+        phases << phase.dup
+        break if target
+      end
+
+      carried = mode == :reverify ? step : step - 1
       if source.steps
         source.steps.first(carried).each { step_completed!(it.outcome, it.usage, duration: it.duration) }
       elsif carried.positive?
         # A single-step run graded before keeps its agent outcome; a failed grading lost it.
         completed!(source.scored? ? source.outcome : Outcome.new(:completed), source.usage)
       end
+      @usage = source.usage if mode == :recover
       self
     end
 
-    # Splices in the named phases of the source run, shifted so that its
-    # `through` phase ends now, and moves this run's environment setup back in
-    # front of them: the timeline reads as one run.
-    def adopt_phases!(source, names, through: names.last, now: Time.now.utc)
-      delta = now - source.phases.find { it.name == through }.finished_at
-
-      setup = phases.first
-      shift = source.phases.find { it.name == setup.name }.finished_at + delta - setup.finished_at
-      phases[0] = Phase.new(setup.name, started_at: setup.started_at + shift, finished_at: setup.finished_at + shift)
-
-      source.phases.select { names.include?(it.name) }.each do |phase|
-        phases << Phase.new(phase.name, started_at: phase.started_at + delta, finished_at: phase.finished_at + delta)
-      end
-      self
-    end
-
-    private def aggregate_usage = steps.filter_map(&:usage).reduce(:+)
+    private def aggregate_usage = steps.to_a.map(&:usage).reduce(Usage.zero, :+)
 
     def as_json(**)
       {
@@ -301,9 +283,9 @@ module Lemans
         lemans_version: VERSION,
         tags:, metadata:, phases: phases.map(&:as_json),
         steps: steps&.map(&:as_json), total_steps:,
-        reward:, credit:, features:, outcome: outcome.as_json, usage: usage&.as_json, duration:,
-        started_at: started_at&.iso8601,
-        finished_at: finished_at&.iso8601
+        reward:, features:, outcome: outcome.as_json, usage: usage.as_json, duration:,
+        started_at: started_at&.iso8601(6),
+        finished_at: finished_at&.iso8601(6)
       }.compact
     end
 
@@ -319,6 +301,8 @@ module Lemans
         result.metadata = data[:metadata] || {}
         result.restarted_from = Restart.new(**data[:restarted_from]) if data[:restarted_from]
         result.total_steps = data[:total_steps]
+        result.started_at = Time.parse(data[:started_at]) if data[:started_at]
+        result.finished_at = Time.parse(data[:finished_at]) if data[:finished_at]
         phases_from(data).each { result.phases << it }
 
         # Steps first: the stored outcome/usage below override the aggregates.
@@ -329,7 +313,7 @@ module Lemans
         if data[:outcome]
           result.completed!(
             Outcome.from_json(data[:outcome]),
-            data[:usage] && Usage.from_json(data[:usage]),
+            Usage.from_json(data[:usage] || {}),
             # The recorded duration wins over the one derived from phases:
             # older writers timed a slightly wider span.
             duration: data[:duration] || data[:duration_sec]
@@ -337,8 +321,8 @@ module Lemans
         end
 
         unless data[:reward].nil?
-          result.graded!(data[:reward], credit: data[:credit] || data[:reward],
-                                        features: data[:features]&.transform_keys(&:to_s))
+          # 1.x releases kept the fractional grade apart, as `credit:`.
+          result.graded!(data[:credit] || data[:reward], features: data[:features]&.transform_keys(&:to_s))
         end
         result
       end

@@ -23,7 +23,7 @@ class TrialVerifierTestScannerTest < Minitest::Test
         require "suites/extra"
         require_relative "suites/extra"
 
-        LemansReport.base_credit = 0.6
+        LemansReport.base_reward = 0.6
 
         class RequiredTest < Minitest::Test
           def test_required = assert true
@@ -40,8 +40,9 @@ class TrialVerifierTestScannerTest < Minitest::Test
     ) do |scanner|
       assert_equal %w[ExtraTest#test_timestamps RequiredTest#test_required], scanner.tests
       assert_equal({ "ExtraTest#test_timestamps" => 3 }, scanner.points)
-      assert_in_delta 0.6, scanner.base_credit
+      assert_in_delta 0.6, scanner.base_reward
     end
+    scan("verification_test.rb" => "LemansReport.base_credit = 0.7\n") { |scanner| assert_in_delta 0.7, scanner.base_reward }
   end
 
   def test_feature_comments

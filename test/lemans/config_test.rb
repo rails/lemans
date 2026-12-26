@@ -21,10 +21,34 @@ class ConfigTest < Minitest::Test
     config = Lemans::Config.new
 
     assert_equal "miniswen", config.agent_name
+    assert_empty config.models
     assert_equal 4, config.concurrency
     assert_equal 1, config.attempts
-    assert_equal "daytona", config.backend
     assert_empty config.tasks
+  end
+
+  def test_backend_precedence
+    assert_equal "docker", Lemans::Config.new.backend
+
+    environment = Lemans::Config::Environment.from_config("backend" => "bench-backend")
+    config = Lemans::Config.new(environment:)
+    assert_equal "bench-backend", config.backend
+
+    config.load_options(backend: "cli-backend")
+    assert_equal "cli-backend", config.backend
+  end
+
+  def test_remote_revision
+    previous = ENV["COMMIT_SHA"]
+    [ true, false ].each do |dirty|
+      revision = Lemans::Config::Revision.new("abc123", dirty)
+      ENV["COMMIT_SHA"] = revision.to_env
+
+      assert_equal revision.as_json, Lemans::Config.new.revision.as_json
+    end
+    assert_nil Lemans::Config::Revision.new.to_env
+  ensure
+    ENV["COMMIT_SHA"] = previous
   end
 
   def test_tasks
@@ -209,12 +233,40 @@ class ConfigTest < Minitest::Test
     end
   end
 
+  def test_inherited_network_hosts
+    Dir.mktmpdir do |dir|
+      root = Pathname(dir)
+      root.join("bench.yml").write(<<~YAML)
+        agent: { name: miniswen, model: m, environment: { network: { mode: allowlist, hosts: [openrouter.ai] } } }
+        verifier: { environment: { network: { mode: allowlist, hosts: [openrouter.ai] } } }
+        environment: { network: { mode: allowlist, hosts: [openrouter.ai] } }
+      YAML
+      child = root.join("child")
+      child.mkpath
+      child.join("bench.yml").write(<<~YAML)
+        inherit_from: ../bench.yml
+        agent: { environment: { network: { mode: public } } }
+        verifier: { environment: { network: { mode: none } } }
+        environment: { network: { mode: public } }
+      YAML
+      config = Lemans::Config.load_file(child.to_s)
+      policies = [ config.agent.environment, config.verifier.environment, config.environment ].map(&:network)
+
+      assert_equal %w[public none public], policies.map(&:mode)
+      assert_equal [ nil ], policies.map(&:hosts).uniq
+
+      child.join("bench.yml").write("inherit_from: ../bench.yml\nagent: { environment: { network: { mode: public, hosts: [a.com] } } }\n")
+      assert_raises(Lemans::ConfigError) { Lemans::Config.load_file(child.to_s) }
+    end
+  end
+
   def test_a_task_bench_yml_tunes_the_bench_for_that_task
     Dir.mktmpdir do |dir|
       root = Pathname(dir)
       root.join("environment").mkpath
       root.join("environment/Dockerfile").write("FROM scratch\n")
       root.join("bench.yml").write(<<~YAML)
+        instruction_suffix: Follow the project conventions.
         agent:
           name: miniswen
           model: m
@@ -240,6 +292,8 @@ class ConfigTest < Minitest::Test
 
       assert_same config, light.config
       assert_same config, heavy.config.parent
+      assert_equal "Go.\n\nFollow the project conventions.\n", light.instruction
+      assert_equal light.instruction, heavy.instruction
       assert_in_delta 1800, light.config.agent.timeout
       assert_in_delta 10_800, heavy.config.agent.timeout
       assert_equal 100, heavy.config.agent.step_limit
