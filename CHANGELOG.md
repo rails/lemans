@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+- Secrets filter: redact the whole of a secret that starts with another secret's value, not only the shorter prefix.
+
 ## [2.0.0.rc.1] - 2026-12-17
 
 ### Sandboxes
