@@ -138,6 +138,18 @@ class MiniswenInstalledTest < Minitest::Test
     assert_equal (30 * 60) + 300 + Lemans::Agents::MiniswenInstalled::EXEC_SLACK_SEC, shell.timeouts.last
   end
 
+  def test_unlimited_session
+    agent, task = build_agent
+    agent.profile.timeout = agent.profile.step_limit = agent.profile.exec_timeout = 0
+    shell = TestEnvironment.new(files: { Lemans::Agents::MiniswenInstalled::RESULTS_PATH => remote_result_json })
+
+    with_openrouter_key { agent.run(task, shell) }
+
+    assert_equal 0, shell.timeouts.last
+    assert_includes shell.commands.last, "--max-steps 0 --max-time 0 --exec-timeout 0"
+    assert_includes shell.commands.last, "--max-cost 5.0"
+  end
+
   def test_a_missing_result_file_is_an_infrastructure_failure_with_the_runs_output
     agent, task = build_agent
     shell = TestEnvironment.new

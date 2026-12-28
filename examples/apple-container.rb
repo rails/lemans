@@ -50,9 +50,12 @@ class AppleContainerEnvironment < Lemans::Environment
   def exec(command, timeout: nil, env: {})
     timeout ||= DEFAULT_TIMEOUT
     env = proxy_env.merge(env)
-    argv = [ "exec", *env.flat_map { |key, value| [ "--env", "#{key}=#{value}" ] },
-             container, "timeout", timeout.to_i.to_s, "bash", "-c", command ]
-    capture(*argv, command:, timeout: timeout + 30)
+    argv = [ "exec", *env.flat_map { |key, value| [ "--env", "#{key}=#{value}" ] }, container ]
+    if timeout.positive?
+      argv += [ "timeout", timeout.to_i.to_s ]
+      outer_timeout = timeout + 30
+    end
+    capture(*argv, "bash", "-c", command, command:, timeout: outer_timeout)
   end
 
   def upload(local_path, remote_path) = container!("cp", local_path.to_s, "#{container}:#{remote_path}")

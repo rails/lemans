@@ -65,7 +65,11 @@ module Lemans
 
       def raw_result_for(_run_result) = @raw_result
 
-      def outer_timeout = profile.timeout + profile.exec_timeout + EXEC_SLACK_SEC
+      def outer_timeout
+        return 0 if profile.timeout.zero?
+
+        profile.timeout + profile.exec_timeout + EXEC_SLACK_SEC
+      end
 
       # A missing credential fails the run before the sandbox executes
       # anything: it is the operator's configuration to fix, not a trial result.

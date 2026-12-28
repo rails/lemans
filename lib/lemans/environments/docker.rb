@@ -43,10 +43,14 @@ module Lemans
         argv = [ "exec", "--user", "0" ]
         env = proxy_env.merge(env) if network.allowlist?
         env.each { |key, value| argv += [ "--env", "#{key}=#{value}" ] }
+        argv << container
         # The in-container timeout is what actually kills the process
-        argv += [ container, "timeout", timeout.to_i.to_s, "bash", "-c", command ]
+        if timeout.positive?
+          argv += [ "timeout", timeout.to_i.to_s ]
+          outer_timeout = timeout + EXEC_SLACK
+        end
 
-        capture("docker", *argv, command:, timeout: timeout + EXEC_SLACK)
+        capture("docker", *argv, "bash", "-c", command, command:, timeout: outer_timeout)
       end
 
       def upload(local_path, remote_path)
@@ -195,12 +199,12 @@ module Lemans
         ExecResult.capture(command) do |output|
           Open3.popen2e(*argv) do |stdin, pipe, wait|
             stdin.close
-            deadline = now + timeout
+            deadline = now + timeout if timeout
             timed_out = false
 
             loop do
-              remaining = deadline - now
-              if remaining <= 0
+              remaining = deadline - now if deadline
+              if remaining && remaining <= 0
                 timed_out = true
                 kill(wait.pid)
                 break
