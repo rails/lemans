@@ -109,6 +109,8 @@ verifier:
   # restore: [test, bin]                            # [optional] paths restored from the pre-agent snapshot, so grading can't be tampered with
 ```
 
+Set `agent.timeout`, `agent.step_limit` or `agent.exec_timeout` to `0` to disable the corresponding limit on session duration, agent steps or individual commands. Omitting a key uses its default.
+
 On the Docker backend, `allowlist` sends traffic through a proxy container. Only tools that use `http_proxy`/`https_proxy` can reach the listed hosts. Host names must match exactly, and IP ranges are not supported. See [the proxy README](lib/lemans/environments/docker/proxy/README.md).
 
 Docker is the default backend. To use Daytona select it with `environment.backend` in `bench.yml` or pass `--backend` on the command line.

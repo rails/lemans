@@ -117,6 +117,20 @@ class DockerEnvironmentTest < Minitest::Test
     assert_operator result.duration, :>=, 0
   end
 
+  def test_exec_without_a_deadline
+    environment, calls = started
+    environment.exec("run-agent", timeout: 0)
+    environment.exec("setup")
+
+    refute_includes calls.first[:argv], "timeout"
+    assert_equal [ environment.container, "bash", "-c", "run-agent" ], calls.first[:argv].last(4)
+    assert_nil calls.first[:timeout]
+    assert_equal Lemans::Environment::DEFAULT_TIMEOUT + Lemans::Environments::Docker::EXEC_SLACK, calls.last[:timeout]
+
+    result = environment_for.send(:capture, RbConfig.ruby, "-e", 'print "done"', timeout: nil)
+    assert_equal [ 0, "done" ], [ result.exit_code, result.output ]
+  end
+
   def test_capture_large_output
     command = 'STDOUT.sync = true; print "begin", "x" * 250_000; warn "end"; exit 3'
     result = environment_for.send(:capture, RbConfig.ruby, "-e", command, timeout: 10)
