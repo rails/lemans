@@ -26,7 +26,7 @@ class AllowlistProxyTest < Minitest::Test
   end
 
   def teardown
-    @proxy.kill
+    @proxy.kill.join
     @origin.close
     @origin_thread.join
   end
