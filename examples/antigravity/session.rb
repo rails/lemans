@@ -17,6 +17,9 @@ class AntigravityAgent::Session
     prior = JSON.parse(history)
     id = prior["conversation_id"] if prior.is_a?(Hash)
     raise Lemans::ConfigError, "antigravity: invalid conversation ID in recovery history" unless id.is_a?(String) && UUID.match?(id)
+    if prior["outcome"] == "completed" && !prior.key?("database")
+      raise Lemans::ConfigError, "antigravity: completed session has no recovery checkpoint"
+    end
 
     elapsed = prior.dig("timing", "executor_elapsed_seconds")
     unless elapsed.is_a?(Numeric) && elapsed.finite? && elapsed >= 0 && prior["model"].is_a?(String) && prior["pricing"].is_a?(Hash) &&
@@ -73,14 +76,26 @@ class AntigravityAgent::Session
   end
 
   def collect(id, prior:)
-    databases = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'").output.lines(chomp: true)
-    id = File.basename(databases.first, ".db") if id.to_s.empty? && databases.one?
+    files = @environment.exec!("find #{CONFIG}/conversations -maxdepth 1 -type f -name '*.db' -printf '%f\\n'").output.lines(chomp: true)
+    @databases = files.map { File.basename(it, ".db") }.select { UUID.match?(it) }
+    id = @databases.first if id.to_s.empty? && @databases.one?
     return { "conversation_id" => id, "transcript" => [] } unless id.is_a?(String) && UUID.match?(id)
 
-    raw = collect_conversation(id, databases, prior).merge("conversation_id" => id)
-    children = databases.map { File.basename(it, ".db") }.select { UUID.match?(it) && it != id }
-    raw["subagents"] = children.to_h { |child| [ child, collect_conversation(child, databases, prior&.dig("subagents", child)) ] }
+    raw = collect_conversation(id, prior).merge("conversation_id" => id)
+    raw["subagents"] = (@databases - [ id ]).to_h { |child| [ child, collect_conversation(child, prior&.dig("subagents", child)) ] }
     raw
+  end
+
+  def database?(id) = @databases.include?(id)
+
+  def checkpoint!(raw)
+    raw.fetch("subagents", {}).merge(raw.fetch("conversation_id") => raw).each do |id, conversation|
+      next unless database?(id)
+
+      db = "#{CONFIG}/conversations/#{id}.db"
+      conversation["database"] = Base64.strict_encode64(download(db))
+      conversation["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{db}-wal").success?
+    end
   end
 
   def close
@@ -89,13 +104,8 @@ class AntigravityAgent::Session
 
   private
 
-  def collect_conversation(id, databases, prior)
+  def collect_conversation(id, prior)
     raw = { "transcript" => prior&.fetch("transcript") || [] }
-    db = "#{CONFIG}/conversations/#{id}.db"
-    if databases.include?("#{id}.db")
-      raw["database"] = Base64.strict_encode64(download(db))
-      raw["wal"] = Base64.strict_encode64(download("#{db}-wal")) if @environment.exec("test -s #{db}-wal").success?
-    end
     brain = "#{CONFIG}/brain/#{id}"
     files = @environment.exec!("if test -d #{brain}; then find #{brain} -type f -printf '%P\\0'; fi").output.split("\0")
     transcript = ".system_generated/logs/transcript_full.jsonl"
