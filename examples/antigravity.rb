@@ -78,7 +78,7 @@ class AntigravityAgent < Lemans::Agent
       diagnostic = report&.fetch("error", nil) || output.grep(String).last(20).join.strip
       error = "antigravity: no successful result (exit #{finished.exit_code}): #{diagnostic}"
     end
-    response_for(raw, status: status || :completed, error:, prior:)
+    response_for(raw, status: status || :completed, error:, prior:, session:)
   ensure
     session&.close
   end
@@ -105,7 +105,7 @@ class AntigravityAgent < Lemans::Agent
     "#{PATH}; cd #{Shellwords.escape(task.environment.workdir)} && HOME=#{Session::HOME_DIR} exec #{args.shelljoin}"
   end
 
-  def response_for(raw, status: :completed, error: nil, prior: nil)
+  def response_for(raw, status: :completed, error: nil, prior: nil, session: nil)
     trajectory = Trajectory.new(raw)
     usage = trajectory.usage
     if status == :completed && !error
@@ -116,11 +116,12 @@ class AntigravityAgent < Lemans::Agent
       elsif previous && !trajectory.measured_response?(new_responses) &&
             previous.usage.input_tokens == usage.input_tokens && previous.usage.output_tokens == usage.output_tokens
         error = "antigravity: no recorded usage for the recovered response"
-      elsif !raw["database"]
+      elsif !session.database?(raw["conversation_id"])
         error = "antigravity: missing native conversation database"
       end
     end
     outcome = Lemans::Result::Outcome.new(error ? :agent_error : status, error)
+    session&.checkpoint!(raw) unless outcome.completed?
     raw.merge!("outcome" => outcome.status.to_s, "error" => error,
                "estimated_cost_usd" => usage.estimated_cost_usd, "billed_cost_usd" => usage.billed_cost_usd,
                "usage" => trajectory.result_usage, "model_usage" => trajectory.model_usage)

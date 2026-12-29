@@ -139,7 +139,7 @@ class AntigravityTest < Minitest::Test
   end
 
   def test_native_recovery_files
-    raw = checkpoint.merge("wal" => Base64.strict_encode64("binary\xFF".b),
+    raw = checkpoint.merge("outcome" => "completed", "wal" => Base64.strict_encode64("binary\xFF".b),
                            "brain_files" => { ".system_generated/steps/2/output.txt" => Base64.strict_encode64("prior tool output") })
     prior = AntigravityAgent::Session.recover(JSON.generate(raw))
     uploads = {}
@@ -153,6 +153,62 @@ class AntigravityTest < Minitest::Test
       JSON.generate(checkpoint.merge("database" => "bad")), JSON.generate(raw.merge("wal" => "bad")),
       JSON.generate(raw.merge("brain_files" => { "../settings.json" => "" })) ].each do |raw|
       assert_raises(Lemans::ConfigError) { AntigravityAgent::Session.recover(raw) }
+    end
+  end
+
+  def test_checkpoints_only_for_interrupted_sessions
+    child = "00000000-0000-4000-abcd-000000000001"
+    config = AntigravityAgent::Session::CONFIG
+    transcript = ".system_generated/logs/transcript_full.jsonl"
+    output = ".system_generated/steps/2/output.txt"
+    turn = { "type" => "PLANNER_RESPONSE", "step_index" => 1, "input_tokens" => 5, "cache_read_tokens" => 0, "output_tokens" => 1 }
+    files = {}
+    ids = [ ID, child ]
+    ids.each do |id|
+      files["#{config}/brain/#{id}/#{transcript}"] = JSON.generate(turn)
+      files["#{config}/brain/#{id}/#{output}"] = "output #{id}"
+      files["#{config}/brain/#{id}/scratch/foo.rb"] = "script #{id}"
+    end
+    events = [ { event: "init", conversation_id: ID }, { event: "result", result: { conversation_id: ID, status: "SUCCESS" } } ]
+    env = TestEnvironment.new(files:)
+    executor = lambda do |command, **|
+      text = case command
+      when / exec agy / then events.map { JSON.generate(it) }.join("\n")
+      when /find .*conversations/ then ids.map { "#{it}.db" }.join("\n")
+      when /find .*brain/ then [ transcript, output, "scratch/foo.rb" ].join("\0")
+      else ""
+      end
+      Lemans::Environment::ExecResult.new(command:, output: text, exit_code: 0, duration: 2)
+    end
+
+    env.stub(:exec, executor) do
+      response = @agent.run(@task, env)
+      assert_equal :completed, response.outcome.status
+      raw = JSON.parse(response.raw_result)
+      assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
+      [ raw, raw.fetch("subagents").fetch(child) ].zip(ids).each do |conversation, id|
+        assert_empty conversation.slice("database", "wal")
+        assert_equal [ turn ], conversation.fetch("transcript")
+        assert_equal({ output => "output #{id}", "scratch/foo.rb" => "script #{id}" }, conversation.fetch("brain_files").transform_values { Base64.strict_decode64(it) })
+      end
+      error = assert_raises(Lemans::ConfigError) { AntigravityAgent::Session.recover(response.raw_result) }
+      assert_equal "antigravity: completed session has no recovery checkpoint", error.message
+
+      ids.each do |id|
+        files["#{config}/conversations/#{id}.db"] = "SQLite format 3\0#{id}"
+        files["#{config}/conversations/#{id}.db-wal"] = "wal #{id}"
+      end
+      ids.delete(ID)
+      assert_equal "antigravity: missing native conversation database", @agent.run(@task, env).error
+      ids.unshift(ID)
+      events.pop
+      failed = @agent.run(@task, env)
+      assert_equal :agent_error, failed.outcome.status
+      prior = AntigravityAgent::Session.recover(failed.raw_result)
+      [ prior, prior.fetch("subagents").fetch(child) ].zip(ids).each do |conversation, id|
+        assert_equal "SQLite format 3\0#{id}", Base64.strict_decode64(conversation.fetch("database"))
+        assert_equal "wal #{id}", Base64.strict_decode64(conversation.fetch("wal"))
+      end
     end
   end
 
@@ -207,7 +263,7 @@ class AntigravityTest < Minitest::Test
           assert_equal 85, launch.last
           raw = JSON.parse(response.raw_result)
           assert_equal "1.5.25", raw.fetch("version")
-          assert_equal prior.fetch("database"), raw.fetch("database")
+          assert_empty raw.slice("database", "wal")
           assert_equal 7, raw.dig("timing", "executor_elapsed_seconds")
           assert_equal [ 12, 3, 2 ], response.usage.to_h.values_at(:input_tokens, :output_tokens, :steps)
           assert_equal response.usage, AntigravityAgent::Trajectory.new(raw).usage
@@ -235,6 +291,7 @@ class AntigravityTest < Minitest::Test
             assert_equal [ *events.first(2).map { JSON.generate(it) }, "agy diagnostic" ].join("\n"), log
             assert_equal [ outcome, error ], [ interrupted.outcome.status, interrupted.error ]
             assert_equal response.usage, interrupted.usage
+            assert_equal prior.fetch("database"), session.recover(interrupted.raw_result).fetch("database")
           end
           exit_code = 124
           init = events.shift
@@ -244,6 +301,7 @@ class AntigravityTest < Minitest::Test
           files[transcript] = JSON.generate(first)
           stale = @agent.run(@task, env, history: JSON.generate(prior))
           assert_includes stale.error, "missing new model response"
+          assert_equal prior.fetch("database"), session.recover(stale.raw_result).fetch("database")
           events.first["conversation_id"] = "00000000-0000-0000-0000-000000000000"
           wrong = @agent.run(@task, env, history: JSON.generate(prior))
           assert_includes wrong.error, "different conversation"
